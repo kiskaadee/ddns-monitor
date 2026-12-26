@@ -234,13 +234,12 @@ impl CloudflareUpdater {
     }
 
     fn lookup(&self) -> Result<LookupResult, UpdateError> {
-        let token = self
-            .credential_source
-            .resolve(self.timeout)
-            .map_err(|e| UpdateError::ConfigurationError {
+        let token = self.credential_source.resolve(self.timeout).map_err(|e| {
+            UpdateError::ConfigurationError {
                 provider: self.name.clone(),
                 details: e.to_string(),
-            })?;
+            }
+        })?;
 
         let auth_header = format!("Bearer {}", token);
 

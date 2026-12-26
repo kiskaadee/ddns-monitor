@@ -195,7 +195,11 @@ fn main() {
                     log::info!("Check succeeded for '{}'", name);
                 }
                 Err(UpdateError::NetworkError { provider, details }) => {
-                    log::error!("Check hit transient network error for '{}': {}", provider, details);
+                    log::error!(
+                        "Check hit transient network error for '{}': {}",
+                        provider,
+                        details
+                    );
                     eprintln!("Temporary failure checking {}: {}", provider, details);
                     total_failures += 1;
                     network_failures += 1;
@@ -263,7 +267,10 @@ fn main() {
         }
         Err(ServiceError::Resolve(ResolveError::AllProvidersFailed(msg))) => {
             log::error!("All IP providers failed (temporary): {}", msg);
-            eprintln!("Temporary failure: all IP discovery providers failed: {}", msg);
+            eprintln!(
+                "Temporary failure: all IP discovery providers failed: {}",
+                msg
+            );
             std::process::exit(EX_TEMPFAIL);
         }
         Err(e) => {

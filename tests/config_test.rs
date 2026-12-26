@@ -100,11 +100,11 @@ fn test_resolve_credential_from_file() {
 
 #[test]
 fn test_resolve_credential_from_command_success_and_trim() {
-    let src = CredentialSource::Command(vec![
-        "printf".to_string(),
-        "  cf-token-xyz \n".to_string(),
-    ]);
-    let secret = src.resolve(Duration::from_secs(2)).expect("command succeeds");
+    let src =
+        CredentialSource::Command(vec!["printf".to_string(), "  cf-token-xyz \n".to_string()]);
+    let secret = src
+        .resolve(Duration::from_secs(2))
+        .expect("command succeeds");
     assert_eq!(secret, "cf-token-xyz");
 }
 

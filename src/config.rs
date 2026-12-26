@@ -229,7 +229,8 @@ impl SubscriberConfig {
 
     /// Resolves the credential eagerly using the default timeout.
     pub fn resolve_credential(&self) -> Result<String, ConfigError> {
-        self.credential_source()?.resolve(DEFAULT_CREDENTIAL_TIMEOUT)
+        self.credential_source()?
+            .resolve(DEFAULT_CREDENTIAL_TIMEOUT)
     }
 }
 

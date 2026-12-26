@@ -53,7 +53,9 @@ fn test_cloudflare_updater_name_and_happy_path_patch() {
         .match_header("content-type", "application/json")
         .match_body(r#"{"content":"198.51.100.9"}"#)
         .with_status(200)
-        .with_body(r#"{"success":true,"result":{"id":"rec456","content":"198.51.100.9"},"errors":[]}"#)
+        .with_body(
+            r#"{"success":true,"result":{"id":"rec456","content":"198.51.100.9"},"errors":[]}"#,
+        )
         .expect(1)
         .create();
 
@@ -164,10 +166,7 @@ fn test_cloudflare_lazy_credential_command_only_runs_on_update_or_check() {
     ));
     let _ = fs::remove_file(&marker);
 
-    let script = format!(
-        "touch '{}' && printf 'lazy-token'",
-        marker.display()
-    );
+    let script = format!("touch '{}' && printf 'lazy-token'", marker.display());
     let src = CredentialSource::Command(vec!["sh".to_string(), "-c".to_string(), script]);
 
     let mut server = mockito::Server::new();
@@ -227,7 +226,11 @@ fn test_cloudflare_error_mappings() {
             Duration::from_secs(2),
         );
         let err = updater.update(Ipv4Addr::new(1, 2, 3, 4)).unwrap_err();
-        assert!(matches!(err, UpdateError::AuthError { .. }), "got {:?}", err);
+        assert!(
+            matches!(err, UpdateError::AuthError { .. }),
+            "got {:?}",
+            err
+        );
         assert!(!err.to_string().contains("bad-token-never-print"));
     }
 
