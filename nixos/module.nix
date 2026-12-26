@@ -46,7 +46,7 @@ in
       type = lib.types.package;
       default = pkgs.ddns-monitor or (pkgs.rustPlatform.buildRustPackage {
         pname = "ddns-monitor";
-        version = "0.1.0";
+        version = "0.2.0";
         src = ../.;
         cargoLock = {
           lockFile = ../Cargo.lock;

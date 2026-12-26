@@ -6,29 +6,25 @@ Intentional future trajectory and completed milestone log. For the current syste
 
 ## Current Direction
 
-Finish hardening the `v0.2: Cloudflare MVP` milestone test suite, verify live deployment on NixOS, and keep the core small and dependency-light before adding additional DDNS providers.
+`v0.2.0` (Cloudflare MVP) has shipped. The active milestone is `v0.3: Notifications & Live Readiness` — keeping the core small and dependency-light while adding rotation hooks, lazy `DynuUpdater` credentials, and non-NixOS systemd examples before adding additional DDNS providers.
 
 ---
 
-## Near Term (`v0.2: Cloudflare MVP`)
+## Near Term (`v0.3: Notifications & Live Readiness`)
 
-- [ ] **Close Issue [#4](https://github.com/kiskaadee/ddns-monitor/issues/4)** (`test: add --check CLI seam and harden test suite`):
-  - Add a mockable base-URL test seam for `--check` exit codes (`0`, `1`, `75`) and mixed `cloudflare` + `dynu` summary (`Check complete: 1 passed, 1 skipped.`).
-  - Eliminate remaining pre-existing `unsafe` env-var mutation (`tests/cloudflare_plugin_test.rs`, `tests/cli_test.rs`, and `test_resolve_credential_from_env` → `ENV_LOCK`).
-  - Expand Cloudflare `PATCH`/error/redaction coverage and add a seam covering `InvalidProxyUrl` / `RequireHttpsOnly` / `TlsRequired`.
-  - Add end-to-end `NoChange` lazy-credential test, replace hardcoded `/tmp` paths with RAII temp dirs, and split compound `_and_` tests.
-  - Evaluate aligning `DynuUpdater::name()` with `dynu:<domain>`.
-- [ ] **Live homelab smoke test**: Run `ddns-monitor --check` against live Cloudflare credentials (`RV-06`) and complete NixOS cutover retiring legacy Dynu/ad-hoc DDNS scripts.
-- [ ] **Tag `v0.2.0`**: Bump crate/flake/module versions from `0.1.0` once `#4` and the live smoke test are complete.
+- [x] **Issue [#10](https://github.com/kiskaadee/ddns-monitor/issues/10)** — Bump crate, flake, and NixOS module version strings from `0.1.0` to `0.2.0` and reconcile `ROADMAP.md`.
+- [ ] **Issue [#11](https://github.com/kiskaadee/ddns-monitor/issues/11)** — Add `on_update_command` argv hook for IP rotation notifications.
+- [ ] **Issue [#12](https://github.com/kiskaadee/ddns-monitor/issues/12)** — Migrate `DynuUpdater` to lazy `CredentialSource` resolution.
+- [ ] **Issue [#13](https://github.com/kiskaadee/ddns-monitor/issues/13)** — Ship generic non-NixOS systemd unit and timer examples.
+
+> **Separate track (outside this repository):** Live `~/Config` deployment, `OnFailure` D-Bus/DMS notifications, and the live Cloudflare `--check` smoke test (`RV-06`) are tracked outside `ddns-monitor`.
 
 ---
 
 ## Medium Term
 
-- [ ] **`DuckDNSUpdater` plugin** — Class A contract spec verified in [docs/contracts/class-a-duckdns.md](docs/contracts/class-a-duckdns.md).
-- [ ] **`NoIpUpdater` plugin** — Class A contract spec verified in [docs/contracts/class-a-noip.md](docs/contracts/class-a-noip.md).
-- [ ] **Generic non-NixOS systemd unit** — Ship a ready-to-copy `ddns-monitor.service` / `ddns-monitor.timer` pair alongside cron instructions.
-- [ ] **Lazy credential resolution for `DynuUpdater`** — Align `dynu` with `cloudflare`'s lazy `CredentialSource` model.
+- [ ] **`DuckDNSUpdater` plugin** — Class A contract spec verified in [docs/contracts/class-a-duckdns.md](docs/contracts/class-a-duckdns.md); deferred until needed (YAGNI).
+- [ ] **`NoIpUpdater` plugin** — Class A contract spec verified in [docs/contracts/class-a-noip.md](docs/contracts/class-a-noip.md); deferred until needed (YAGNI).
 
 ---
 
@@ -53,11 +49,12 @@ Finish hardening the `v0.2: Cloudflare MVP` milestone test suite, verify live de
 
 ## Completed
 
-### `v0.2: Cloudflare MVP` (in progress — 1 issue left: [#4](https://github.com/kiskaadee/ddns-monitor/issues/4))
+### `v0.2: Cloudflare MVP` (released as `v0.2.0` at `4a3c72c`, closed Milestone 1)
 - [x] **2026-12-26** — `CloudflareUpdater` (`zone`-only, minimal `PATCH {"content": ip}`), lazy `CredentialSource` (`Env` / `File` / direct-argv `Command`), `$XDG_STATE_HOME` / `~/.local/state/ddns-monitor/`, `--check`, exit `75` (`EX_TEMPFAIL`), and plain-`nixpkgs` builds (`364bfa5`, `cb81ff7`).
 - [x] **2026-12-26** — Baseline `cargo fmt`, GitHub Actions CI (`.github/workflows/ci.yml`), and tracked `.githooks/pre-commit` auto-wired via `flake.nix` (PR [#6](https://github.com/kiskaadee/ddns-monitor/pull/6), `db24e1c`).
 - [x] **2026-12-26** — Hardened `credentials_command` (`64 KiB + 1` cap, `mpsc::recv_timeout`, control-char rejection), unified config validation, Cloudflare API parsing (`result: null`, ASCII ID allowlist, non-ASCII token guard, non-transport `ureq` error mapping), and absolute `XDG_STATE_HOME` (PR [#7](https://github.com/kiskaadee/ddns-monitor/pull/7), `b4772e1`).
 - [x] **2026-12-26** — Fixed `nixos/module.nix` TOML `null`s, `${provider}-${domain}.secret` `LoadCredential` with collision/character `assertions`, `SuccessExitStatus = [ 75 ]`, `ProtectHome` docs, `nixos-module` `tomllib` flake check, and explicit `--check` output for `dynu` and `subscribers = []` (PR [#8](https://github.com/kiskaadee/ddns-monitor/pull/8), `ab6c112`).
+- [x] **2026-12-26** — Aligned `DynuUpdater::name()` to `dynu:<domain>`, added `DDNS_CLOUDFLARE_BASE_URL` seam for `--check` CLI coverage, and hardened test suite to 105 tests (PR [#9](https://github.com/kiskaadee/ddns-monitor/pull/9) / issue [#4](https://github.com/kiskaadee/ddns-monitor/issues/4), `4a3c72c`).
 
 ### `v0.1: Core Architecture & Dynu MVP`
 - [x] **2026-10-27** — Clean-architecture domain layer, TOML config, `IpMonitorService`, `HttpIpResolver`, atomic JSON state + JSONL history, `DynuUpdater`, CLI composition root, and `nixos/module.nix` (`9ece94c`–`28fac17`).

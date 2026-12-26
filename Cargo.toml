@@ -1,6 +1,6 @@
 [package]
 name = "ddns-monitor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Provider-agnostic DDNS monitor with plugin architecture"
 license = "Unlicense"
