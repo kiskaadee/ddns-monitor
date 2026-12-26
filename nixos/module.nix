@@ -28,13 +28,14 @@ let
     subscribers = subscribersConfig;
   };
 
-  # Extract LoadCredential strings for systemd.
+  # Extract subscribers that use credentialsFile for LoadCredential generation and validation.
   # Why: prefix with sub.provider to prevent filename collisions when multiple
   # providers target the same domain.
-  credentialLoads = lib.concatMap (sub:
-    lib.optional (sub.credentialsFile != null)
-      "${sub.provider}-${sub.domain}.secret:${sub.credentialsFile}"
-  ) cfg.subscribers;
+  credSubscribers = lib.filter (sub: sub.credentialsFile != null) cfg.subscribers;
+  credIds = map (sub: "${sub.provider}-${sub.domain}.secret") credSubscribers;
+  credentialLoads = map (sub:
+    "${sub.provider}-${sub.domain}.secret:${sub.credentialsFile}"
+  ) credSubscribers;
 
 in
 {
@@ -127,8 +128,12 @@ in
               Argv command (executed directly, no shell) whose stdout yields the credential.
               Executables must use absolute paths because systemd runs with a minimal PATH.
               Note that ProtectHome = true blocks reading keys under /root or /home; store
-              keys outside home directories (e.g. /run/secrets or LoadCredential) or override
-              with systemd.services.ddns-monitor.serviceConfig.ProtectHome = lib.mkForce false;.
+              keys outside home directories (e.g. /run/secrets) or override with
+              systemd.services.ddns-monitor.serviceConfig.ProtectHome = lib.mkForce false;.
+              LoadCredential is auto-generated only for credentialsFile; using LoadCredential
+              for a credentialsCommand key requires manually setting
+              systemd.services.ddns-monitor.serviceConfig.LoadCredential and referencing
+              $CREDENTIALS_DIRECTORY/... .
             '';
           };
         };
@@ -139,6 +144,20 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = lib.all (sub:
+          builtins.match "[^:/[:space:]]+" sub.provider != null
+          && builtins.match "[^:/[:space:]]+" sub.domain != null
+        ) credSubscribers;
+        message = "services.ddns-monitor.subscribers with credentialsFile must have non-empty provider and domain values without ':', '/', or whitespace.";
+      }
+      {
+        assertion = lib.length (lib.unique credIds) == lib.length credIds;
+        message = "services.ddns-monitor.subscribers with credentialsFile must have unique LoadCredential IDs (\"\${provider}-\${domain}.secret\").";
+      }
+    ];
+
     systemd.services.ddns-monitor = {
       description = "DDNS Smart IP Change Monitor and Updater";
       after = [ "network-online.target" ];
@@ -151,8 +170,9 @@ in
         StateDirectory = "ddns-monitor";
         ExecStart = "${cfg.package}/bin/ddns-monitor --config ${configFile}";
         TimeoutSec = 60;
-        # Why: ddns-monitor exits with EX_TEMPFAIL (75) on transient upstream/network
-        # failures; treating it as a clean exit prevents noisy failed-unit alerts.
+        # Why: normal mode exits 75 (EX_TEMPFAIL) only on AllProvidersFailed (update
+        # failures exit 1), and --check exits 75 on all-network/5xx/429 errors;
+        # treating 75 as a clean exit prevents noisy failed-unit alerts.
         SuccessExitStatus = [ 75 ];
         LoadCredential = credentialLoads;
 
@@ -161,8 +181,11 @@ in
         PrivateTmp = true;
         ProtectSystem = "strict";
         # Why: hardened default blocks /root and /home; credentialsCommand reading keys
-        # there requires moving keys outside home dirs (e.g. /run/secrets / LoadCredential)
-        # or overriding ProtectHome = lib.mkForce false;.
+        # there requires moving keys outside home dirs (e.g. /run/secrets) or overriding
+        # ProtectHome = lib.mkForce false;. LoadCredential is auto-generated only for
+        # credentialsFile; using LoadCredential for a credentialsCommand key requires
+        # manually setting systemd.services.ddns-monitor.serviceConfig.LoadCredential
+        # and referencing $CREDENTIALS_DIRECTORY/... .
         ProtectHome = true;
         ReadWritePaths = [ "/var/lib/ddns-monitor" ];
       };

@@ -184,7 +184,7 @@ provider = "dynu"
 domain = "backupserver.me"
 credentials_env = "DYNU_PASSWORD_2"
 
-# future
+# Cloudflare example
 # [[subscribers]]
 # provider = "cloudflare"
 # domain = "example.com"

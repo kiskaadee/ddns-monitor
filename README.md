@@ -83,7 +83,7 @@ Run once (or schedule via cron / systemd timer):
 
 - **State & history precedence**: explicit `state_path`/`history_path` → `STATE_DIRECTORY` → `$XDG_STATE_HOME/ddns-monitor/` → `$HOME/.local/state/ddns-monitor/` → `/var/lib/ddns-monitor/` (relative `XDG_STATE_HOME` values and blank explicit overrides are ignored).
 - **Exit codes**:
-  - `0`: Updated, no change, or `--check` passed.
+  - `0`: Updated, no change, or `--check` passed/skipped/no subscribers configured.
   - `1`: Configuration, authentication, or update failure.
   - `75` (`EX_TEMPFAIL`): All IP providers failed or `--check` hit transient network/5xx/429 errors.
 
@@ -133,7 +133,7 @@ Import `nixosModules.default` and configure `services.ddns-monitor`:
 
 - Exposes `zone`, `credentialsFile`, `credentialsEnv`, and `credentialsCommand` on `services.ddns-monitor.subscribers`.
 - Uses `StateDirectory = "ddns-monitor"`, `LoadCredential` keyed on `${provider}-${domain}.secret` (when `credentialsFile` is set, avoiding collisions when multiple providers share a domain), and `SuccessExitStatus = [ 75 ]` (matching `EX_TEMPFAIL`).
-- Hardens the unit with `ProtectHome = true` by default — `credentialsCommand` executables must use absolute paths (systemd runs with a minimal `PATH`), and keys must live outside `/root` and `/home` (e.g. `/run/secrets` / `LoadCredential`) or override `systemd.services.ddns-monitor.serviceConfig.ProtectHome = lib.mkForce false;`.
+- Hardens the unit with `ProtectHome = true` by default — `credentialsCommand` executables must use absolute paths (systemd runs with a minimal `PATH`), and keys must live outside `/root` and `/home` (e.g. `/run/secrets`) or override `systemd.services.ddns-monitor.serviceConfig.ProtectHome = lib.mkForce false;`. Note that `LoadCredential` is auto-generated only for `credentialsFile`; using `LoadCredential` for a `credentialsCommand` key requires manually setting `systemd.services.ddns-monitor.serviceConfig.LoadCredential` and referencing `$CREDENTIALS_DIRECTORY/...`.
 - Runs as a oneshot systemd timer (`interval = "30min"`, `onBootSec = "5min"` defaults).
 
 ---

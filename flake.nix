@@ -137,8 +137,8 @@
         };
 
         # Why: exercise all three credential modes (command + zone, file, env) across
-        # nullable TOML fields, and share "example.com" across two providers to catch
-        # LoadCredential / credentials_file filename collisions.
+        # nullable TOML fields, and share "example.com" across two providers using
+        # credentialsFile to catch LoadCredential / credentials_file filename collisions.
         nixos-module =
           let
             eval = nixpkgs.lib.nixosSystem {
@@ -177,6 +177,11 @@
                       {
                         provider = "cloudflare";
                         domain = "example.com";
+                        credentialsFile = "/run/secrets/cf-apex";
+                      }
+                      {
+                        provider = "cloudflare";
+                        domain = "env.example.com";
                         credentialsEnv = "CF_API_TOKEN";
                       }
                     ];
@@ -185,6 +190,8 @@
               ];
             };
             svc = eval.config.systemd.services.ddns-monitor.serviceConfig;
+            configFlags =
+              builtins.filter (x: x == "--config") (plainPkgs.lib.splitString " " svc.ExecStart);
             execMatch = builtins.match ".*--config ([^ ]+).*" svc.ExecStart;
             # Why: builtins.match strips string context, so re-attach only the
             # generated TOML derivation's context to ensure the sandbox realizes
@@ -193,17 +200,22 @@
               (k: _: plainPkgs.lib.hasSuffix "-ddns-monitor-config.toml.drv" k)
               (builtins.getContext svc.ExecStart);
             configFile =
-              if execMatch == null
+              if builtins.length configFlags != 1
+              then throw "Expected exactly one --config flag in ExecStart: ${svc.ExecStart}"
+              else if execMatch == null
               then throw "Could not extract --config path from ExecStart: ${svc.ExecStart}"
-              else if configCtx == { }
-              then throw "Could not find ddns-monitor-config.toml.drv context in ExecStart: ${svc.ExecStart}"
+              else if builtins.length (builtins.attrNames configCtx) != 1
+              then throw "Expected exactly one ddns-monitor-config.toml.drv context in ExecStart: ${svc.ExecStart}"
               else builtins.appendContext (builtins.head execMatch) configCtx;
             hasSuccessExit75 =
               plainPkgs.lib.any (x: toString x == "75") (plainPkgs.lib.toList (svc.SuccessExitStatus or [ ]));
-            hasLoadCredential =
-              builtins.elem
-                "dynu-example.com.secret:/run/secrets/dynu"
-                (plainPkgs.lib.toList (svc.LoadCredential or [ ]));
+            actualLoadCredentials =
+              plainPkgs.lib.sort builtins.lessThan (plainPkgs.lib.toList (svc.LoadCredential or [ ]));
+            expectedLoadCredentials = [
+              "cloudflare-example.com.secret:/run/secrets/cf-apex"
+              "dynu-example.com.secret:/run/secrets/dynu"
+            ];
+            hasExactLoadCredentials = actualLoadCredentials == expectedLoadCredentials;
           in
           plainPkgs.runCommand "nixos-module-check" { } ''
             set -euo pipefail
@@ -211,30 +223,73 @@
               echo "FAIL: systemd service SuccessExitStatus does not contain 75" >&2
               exit 1
             ''}
-            ${plainPkgs.lib.optionalString (!hasLoadCredential) ''
-              echo "FAIL: systemd service LoadCredential does not contain dynu-example.com.secret:/run/secrets/dynu" >&2
+            ${plainPkgs.lib.optionalString (!hasExactLoadCredentials) ''
+              echo 'FAIL: systemd service LoadCredential mismatch: got ${builtins.toJSON actualLoadCredentials}, expected ${builtins.toJSON expectedLoadCredentials}' >&2
               exit 1
             ''}
-            grep -Fq 'zone = "example.com"' ${configFile} || {
-              echo "FAIL: generated TOML missing zone = \"example.com\"" >&2
-              exit 1
+            ${plainPkgs.python3}/bin/python3 - "${configFile}" <<'PY'
+            import sys
+            import tomllib
+
+            with open(sys.argv[1], "rb") as f:
+                data = tomllib.load(f)
+
+            expected = {
+                "ip_providers": {
+                    "timeout_secs": 5,
+                    "urls": [
+                        "https://api.ipify.org",
+                        "https://ifconfig.me/ip",
+                        "https://icanhazip.com",
+                    ],
+                },
+                "subscribers": [
+                    {
+                        "provider": "cloudflare",
+                        "domain": "ssh.example.com",
+                        "zone": "example.com",
+                        "credentials_command": [
+                            "/run/current-system/sw/bin/sops",
+                            "-d",
+                            "--extract",
+                            '["cloudflare"]["api_token"]',
+                            "/run/secrets/cf.yaml",
+                        ],
+                    },
+                    {
+                        "provider": "dynu",
+                        "domain": "example.com",
+                        "credentials_file": "/run/credentials/ddns-monitor.service/dynu-example.com.secret",
+                    },
+                    {
+                        "provider": "cloudflare",
+                        "domain": "example.com",
+                        "credentials_file": "/run/credentials/ddns-monitor.service/cloudflare-example.com.secret",
+                    },
+                    {
+                        "provider": "cloudflare",
+                        "domain": "env.example.com",
+                        "credentials_env": "CF_API_TOKEN",
+                    },
+                ],
             }
-            grep -Fq 'credentials_command' ${configFile} || {
-              echo "FAIL: generated TOML missing credentials_command" >&2
-              exit 1
-            }
-            grep -Fq 'credentials_env = "CF_API_TOKEN"' ${configFile} || {
-              echo "FAIL: generated TOML missing credentials_env = \"CF_API_TOKEN\"" >&2
-              exit 1
-            }
-            grep -Fq 'credentials_file = "/run/credentials/ddns-monitor.service/dynu-example.com.secret"' ${configFile} || {
-              echo "FAIL: generated TOML missing provider-scoped credentials_file" >&2
-              exit 1
-            }
-            if grep -Fq 'null' ${configFile}; then
-              echo "FAIL: generated TOML contains null" >&2
-              exit 1
-            fi
+
+            assert set(data.keys()) == set(expected.keys()), f"top-level keys mismatch: {data.keys()}"
+            assert data["ip_providers"] == expected["ip_providers"], f"ip_providers mismatch: {data['ip_providers']!r}"
+            assert len(data["subscribers"]) == len(expected["subscribers"]), (
+                f"subscriber count mismatch: {len(data['subscribers'])}"
+            )
+            for i, (actual, exp) in enumerate(zip(data["subscribers"], expected["subscribers"])):
+                assert actual == exp, f"subscriber[{i}] mismatch:\n  got:      {actual!r}\n  expected: {exp!r}"
+                for k, v in exp.items():
+                    assert type(actual[k]) is type(v), (
+                        f"subscriber[{i}][{k}] type mismatch: {type(actual[k])} != {type(v)}"
+                    )
+                if "credentials_command" in exp:
+                    assert all(type(elem) is str for elem in actual["credentials_command"]), (
+                        f"subscriber[{i}]['credentials_command'] has non-str element: {actual['credentials_command']!r}"
+                    )
+            PY
             touch "$out"
           '';
       };

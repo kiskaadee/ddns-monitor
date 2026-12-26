@@ -281,8 +281,8 @@ timeout_secs = 1
         "expected explicit empty-subscriber message instead of misleading summary, got:\n{stderr}"
     );
     assert!(
-        stderr.to_lowercase().contains("no subscribers"),
-        "expected stderr to mention 'no subscribers', got:\n{stderr}"
+        stderr.contains("No subscribers configured; nothing to check."),
+        "expected explicit empty-subscriber message, got:\n{stderr}"
     );
 }
 
@@ -329,9 +329,8 @@ credentials_env = "DYNU_CHECK_TEST_TOKEN"
         !stderr.contains("All 1 subscriber check(s) passed"),
         "dynu check must not report misleading passed summary, got:\n{stderr}"
     );
-    let lower = stderr.to_lowercase();
     assert!(
-        lower.contains("skipped") && lower.contains("no remote check"),
-        "expected stderr to contain 'skipped' and 'no remote check', got:\n{stderr}"
+        stderr.contains("Check complete: 0 passed, 1 skipped."),
+        "expected 'Check complete: 0 passed, 1 skipped.', got:\n{stderr}"
     );
 }

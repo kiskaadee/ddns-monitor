@@ -961,20 +961,15 @@ credentials_env = "FOO"
 
 #[test]
 fn test_parse_nixos_generated_toml_shape() {
-    // Why: mirror the exact TOML shape emitted by nixos/module.nix and verified by
-    // flake.nix's checks.<system>.nixos-module (no null fields, provider-scoped
-    // LoadCredential filename, and all three credential modes).
-    let toml_data = r#"
-[ip_providers]
+    // Why: mirror the exact TOML shape emitted by pkgs.formats.toml in nixos/module.nix
+    // and verified by flake.nix's checks.<system>.nixos-module (all three credential modes
+    // and provider-scoped LoadCredential filenames sharing "example.com").
+    let toml_data = r#"[ip_providers]
 timeout_secs = 5
-urls = [
-    "https://api.ipify.org",
-    "https://ifconfig.me/ip",
-    "https://icanhazip.com",
-]
+urls = ["https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com"]
 
 [[subscribers]]
-credentials_command = ["/run/current-system/sw/bin/sops", "-d", "--extract", "[\"cloudflare\"][\"api_token\"]", "/run/secrets/cf.yaml"]
+credentials_command = ["/run/current-system/sw/bin/sops", "-d", "--extract", '["cloudflare"]["api_token"]', "/run/secrets/cf.yaml"]
 domain = "ssh.example.com"
 provider = "cloudflare"
 zone = "example.com"
@@ -985,12 +980,15 @@ domain = "example.com"
 provider = "dynu"
 
 [[subscribers]]
-credentials_env = "CF_API_TOKEN"
+credentials_file = "/run/credentials/ddns-monitor.service/cloudflare-example.com.secret"
 domain = "example.com"
 provider = "cloudflare"
-"#;
 
-    assert!(!toml_data.contains("null"));
+[[subscribers]]
+credentials_env = "CF_API_TOKEN"
+domain = "env.example.com"
+provider = "cloudflare"
+"#;
 
     let config = AppConfig::from_toml(toml_data).expect("nixos-generated TOML shape should parse");
     assert_eq!(
@@ -1002,7 +1000,7 @@ provider = "cloudflare"
         ]
     );
     assert_eq!(config.ip_providers.timeout_secs, 5);
-    assert_eq!(config.subscribers.len(), 3);
+    assert_eq!(config.subscribers.len(), 4);
 
     let sub0 = &config.subscribers[0];
     assert_eq!(sub0.provider, "cloudflare");
@@ -1040,7 +1038,20 @@ provider = "cloudflare"
     assert_eq!(sub2.provider, "cloudflare");
     assert_eq!(sub2.domain, "example.com");
     assert_eq!(sub2.zone, None);
-    assert_eq!(sub2.credentials_env.as_deref(), Some("CF_API_TOKEN"));
-    assert_eq!(sub2.credentials_file, None);
+    assert_eq!(sub2.credentials_env, None);
+    assert_eq!(
+        sub2.credentials_file.as_deref(),
+        Some(Path::new(
+            "/run/credentials/ddns-monitor.service/cloudflare-example.com.secret"
+        ))
+    );
     assert_eq!(sub2.credentials_command, None);
+
+    let sub3 = &config.subscribers[3];
+    assert_eq!(sub3.provider, "cloudflare");
+    assert_eq!(sub3.domain, "env.example.com");
+    assert_eq!(sub3.zone, None);
+    assert_eq!(sub3.credentials_env.as_deref(), Some("CF_API_TOKEN"));
+    assert_eq!(sub3.credentials_file, None);
+    assert_eq!(sub3.credentials_command, None);
 }
