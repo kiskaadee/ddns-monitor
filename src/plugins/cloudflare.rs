@@ -26,6 +26,8 @@ struct CloudflareErrorEnvelope {
 #[derive(Debug, Deserialize)]
 struct CloudflareListEnvelope<T> {
     success: bool,
+    // Why: prevents serde's derive from imposing a T: Default bound on generic
+    // CloudflareListEnvelope<T>.
     #[serde(default = "Option::default")]
     result: Option<Vec<T>>,
     #[serde(default)]
@@ -243,13 +245,12 @@ impl CloudflareUpdater {
 
     fn validate_api_id(&self, id: &str, kind: &str) -> Result<(), UpdateError> {
         // Why: API-returned IDs are interpolated directly into request URL paths;
-        // rejecting path, query, fragment, whitespace, and control characters provides
-        // defense-in-depth against path traversal and URL injection.
-        if id.trim().is_empty()
-            || id.contains("..")
-            || id
-                .chars()
-                .any(|c| matches!(c, '/' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
+        // a strict ASCII allowlist provides defense-in-depth against path traversal
+        // and URL injection.
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         {
             return Err(UpdateError::ProviderRejected {
                 provider: self.name.clone(),
@@ -261,9 +262,13 @@ impl CloudflareUpdater {
 
     fn map_ureq_error(&self, err: ureq::Error, operation: &str) -> UpdateError {
         match err {
-            // Why: request-building and URI errors are deterministic configuration bugs
-            // that must exit 1 instead of retryable EX_TEMPFAIL (75).
-            ureq::Error::Http(_) | ureq::Error::BadUri(_) => UpdateError::ConfigurationError {
+            // Why: request-building, URI, proxy, and TLS-policy errors are deterministic
+            // configuration bugs that must exit 1 instead of retryable EX_TEMPFAIL (75).
+            ureq::Error::Http(_)
+            | ureq::Error::BadUri(_)
+            | ureq::Error::InvalidProxyUrl
+            | ureq::Error::RequireHttpsOnly(_)
+            | ureq::Error::TlsRequired => UpdateError::ConfigurationError {
                 provider: self.name.clone(),
                 details: format!("{} failed: {}", operation, err),
             },
@@ -285,6 +290,15 @@ impl CloudflareUpdater {
                 details: e.to_string(),
             })?;
 
+        // Why: ureq 3 rejects non-ASCII Authorization headers with Error::Protocol,
+        // which would otherwise fall through to retryable NetworkError (EX_TEMPFAIL 75).
+        if !token.is_ascii() {
+            return Err(UpdateError::ConfigurationError {
+                provider: self.name.clone(),
+                details: "Cloudflare API token must contain only ASCII characters".to_string(),
+            });
+        }
+
         let auth_header = format!("Bearer {}", token);
 
         let zones_url = format!("{}/zones", self.base_url);
@@ -299,7 +313,13 @@ impl CloudflareUpdater {
 
         let zones_env: CloudflareListEnvelope<CloudflareZone> =
             self.parse_list_response(zones_resp, "zone lookup")?;
-        let zones = zones_env.result.unwrap_or_default();
+        let zones = zones_env
+            .result
+            .ok_or_else(|| UpdateError::ProviderRejected {
+                provider: self.name.clone(),
+                message: "Cloudflare zone lookup returned success=true with missing or null result"
+                    .to_string(),
+            })?;
 
         if zones.len() != 1 {
             return Err(UpdateError::ConfigurationError {
@@ -327,7 +347,14 @@ impl CloudflareUpdater {
 
         let records_env: CloudflareListEnvelope<CloudflareDnsRecord> =
             self.parse_list_response(records_resp, "record lookup")?;
-        let records = records_env.result.unwrap_or_default();
+        let records = records_env
+            .result
+            .ok_or_else(|| UpdateError::ProviderRejected {
+                provider: self.name.clone(),
+                message:
+                    "Cloudflare record lookup returned success=true with missing or null result"
+                        .to_string(),
+            })?;
 
         if records.len() != 1 {
             return Err(UpdateError::ConfigurationError {
