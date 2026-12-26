@@ -3,13 +3,38 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::domain::errors::ConfigError;
 
-/// Default timeout for credential resolution commands when called standalone.
-const DEFAULT_CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default timeout for credential resolution commands across all DDNS providers.
+pub const DEFAULT_CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum stdout size accepted from `credentials_command` (64 KiB).
+const MAX_CREDENTIAL_STDOUT_BYTES: usize = 64 * 1024;
+
+/// Validates a resolved credential string without leaking its contents in errors.
+fn validate_credential(raw: &str, context: &str, reject_null: bool) -> Result<String, ConfigError> {
+    // Why: trim surrounding whitespace first so trailing newlines from secret files
+    // and commands stay valid while embedded control characters / multiline output
+    // are rejected.
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (reject_null && trimmed == "null") {
+        return Err(ConfigError::Validation(if reject_null {
+            format!("{context} returned an empty or null value")
+        } else {
+            format!("{context} is empty")
+        }));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ConfigError::Validation(format!(
+            "{context} contains invalid control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
 
 /// Source from which a subscriber credential is lazily resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,8 +49,10 @@ pub enum CredentialSource {
 
 impl CredentialSource {
     /// Resolves the credential value, trimming surrounding whitespace and
-    /// rejecting empty strings. For `Command`, enforces `timeout`, inherits
-    /// `stderr`, rejects literal `"null"`, and never includes stdout in errors.
+    /// rejecting empty strings and embedded control characters (including newlines
+    /// and carriage returns). For `Command`, enforces `timeout`, bounds stdout to
+    /// 64 KiB, inherits `stderr`, rejects literal `"null"`, and never includes
+    /// secret or stdout bytes in errors.
     pub fn resolve(&self, timeout: Duration) -> Result<String, ConfigError> {
         match self {
             CredentialSource::Env(var) => {
@@ -33,28 +60,18 @@ impl CredentialSource {
                     var: var.clone(),
                     source,
                 })?;
-                let trimmed = val.trim().to_string();
-                if trimmed.is_empty() {
-                    return Err(ConfigError::Validation(format!(
-                        "Environment variable '{}' is empty",
-                        var
-                    )));
-                }
-                Ok(trimmed)
+                validate_credential(&val, &format!("Environment variable '{var}'"), false)
             }
             CredentialSource::File(path) => {
                 let content = fs::read_to_string(path).map_err(|source| ConfigError::Io {
                     path: path.to_string_lossy().to_string(),
                     source,
                 })?;
-                let trimmed = content.trim().to_string();
-                if trimmed.is_empty() {
-                    return Err(ConfigError::Validation(format!(
-                        "Credential file '{}' is empty",
-                        path.display()
-                    )));
-                }
-                Ok(trimmed)
+                validate_credential(
+                    &content,
+                    &format!("Credential file '{}'", path.display()),
+                    false,
+                )
             }
             CredentialSource::Command(argv) => {
                 if argv.is_empty() || argv[0].trim().is_empty() {
@@ -74,17 +91,21 @@ impl CredentialSource {
                         source,
                     })?;
 
-                let mut stdout_pipe = child.stdout.take().ok_or_else(|| {
+                let stdout_pipe = child.stdout.take().ok_or_else(|| {
                     ConfigError::Validation(format!(
                         "Failed to capture stdout for credential command '{}'",
                         program
                     ))
                 })?;
 
-                let reader = thread::spawn(move || {
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || {
                     let mut buf = Vec::new();
-                    let res = stdout_pipe.read_to_end(&mut buf);
-                    (buf, res)
+                    let res = stdout_pipe
+                        .take((MAX_CREDENTIAL_STDOUT_BYTES + 1) as u64)
+                        .read_to_end(&mut buf);
+                    // Why: ignore send errors when the parent already timed out and dropped rx.
+                    let _ = tx.send((buf, res));
                 });
 
                 let start = Instant::now();
@@ -96,7 +117,10 @@ impl CredentialSource {
                             if start.elapsed() >= timeout {
                                 let _ = child.kill();
                                 let _ = child.wait();
-                                let _ = reader.join();
+                                // Why: a grandchild process may still inherit fd 1 after the
+                                // parent is killed, so waiting on the reader thread would block
+                                // indefinitely past the timeout.
+                                drop(rx);
                                 return Err(ConfigError::Validation(format!(
                                     "Credential command '{}' timed out after {:?}",
                                     program, timeout
@@ -107,7 +131,10 @@ impl CredentialSource {
                         Err(source) => {
                             let _ = child.kill();
                             let _ = child.wait();
-                            let _ = reader.join();
+                            // Why: a grandchild process may still inherit fd 1 after the
+                            // parent is killed, so waiting on the reader thread would block
+                            // indefinitely during error cleanup.
+                            drop(rx);
                             return Err(ConfigError::Io {
                                 path: program.clone(),
                                 source,
@@ -116,18 +143,42 @@ impl CredentialSource {
                     }
                 };
 
-                let (raw_bytes, read_res) = reader.join().map_err(|_| {
-                    ConfigError::Validation(format!(
-                        "Failed reading stdout from credential command '{}'",
-                        program
-                    ))
-                })?;
+                // Why: a direct child can exit cleanly before a grandchild closes inherited
+                // fd 1, so waiting on stdout EOF must also respect the deadline.
+                let (raw_bytes, read_res) =
+                    match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+                        Ok(pair) => pair,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            drop(rx);
+                            return Err(ConfigError::Validation(format!(
+                                "Credential command '{}' timed out after {:?}",
+                                program, timeout
+                            )));
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(ConfigError::Validation(format!(
+                                "Failed reading stdout from credential command '{}'",
+                                program
+                            )));
+                        }
+                    };
 
                 if let Err(source) = read_res {
                     return Err(ConfigError::Io {
                         path: program.clone(),
                         source,
                     });
+                }
+
+                // Why: once the reader thread hits MAX + 1 bytes and drops the pipe read
+                // end, a noisy child may exit with SIGPIPE (EPIPE), so checking the byte
+                // limit first reports the clear size-limit error instead of a confusing
+                // non-zero exit status.
+                if raw_bytes.len() > MAX_CREDENTIAL_STDOUT_BYTES {
+                    return Err(ConfigError::Validation(format!(
+                        "Credential command '{}' stdout exceeded the {} byte limit",
+                        program, MAX_CREDENTIAL_STDOUT_BYTES
+                    )));
                 }
 
                 if !status.success() {
@@ -144,15 +195,7 @@ impl CredentialSource {
                     ))
                 })?;
 
-                let trimmed = raw.trim().to_string();
-                if trimmed.is_empty() || trimmed == "null" {
-                    return Err(ConfigError::Validation(format!(
-                        "Credential command '{}' returned an empty or null value",
-                        program
-                    )));
-                }
-
-                Ok(trimmed)
+                validate_credential(&raw, &format!("Credential command '{program}'"), true)
             }
         }
     }
@@ -200,9 +243,39 @@ pub struct SubscriberConfig {
 }
 
 impl SubscriberConfig {
-    /// Returns the configured credential source in priority order:
-    /// `credentials_env` -> `credentials_file` -> `credentials_command`.
+    /// Validates all configured credential fields and returns the active source in
+    /// priority order: `credentials_env` -> `credentials_file` -> `credentials_command`.
     pub fn credential_source(&self) -> Result<CredentialSource, ConfigError> {
+        // Why: validate every configured field up front so a blank entry cannot silently
+        // shadow or fall through to a lower-precedence source, and so AppConfig::validate()
+        // and credential_source() stay in lockstep.
+        if let Some(ref env_var) = self.credentials_env
+            && env_var.trim().is_empty()
+        {
+            return Err(ConfigError::Validation(format!(
+                "Subscriber for domain '{}' has empty credentials_env",
+                self.domain
+            )));
+        }
+
+        if let Some(ref file_path) = self.credentials_file
+            && file_path.to_string_lossy().trim().is_empty()
+        {
+            return Err(ConfigError::Validation(format!(
+                "Subscriber for domain '{}' has empty credentials_file",
+                self.domain
+            )));
+        }
+
+        if let Some(ref argv) = self.credentials_command
+            && (argv.is_empty() || argv[0].trim().is_empty())
+        {
+            return Err(ConfigError::Validation(format!(
+                "Subscriber for domain '{}' has empty credentials_command",
+                self.domain
+            )));
+        }
+
         if let Some(ref env_var) = self.credentials_env {
             return Ok(CredentialSource::Env(env_var.clone()));
         }
@@ -212,12 +285,6 @@ impl SubscriberConfig {
         }
 
         if let Some(ref argv) = self.credentials_command {
-            if argv.is_empty() || argv[0].trim().is_empty() {
-                return Err(ConfigError::Validation(format!(
-                    "Subscriber for domain '{}' has empty credentials_command",
-                    self.domain
-                )));
-            }
             return Ok(CredentialSource::Command(argv.clone()));
         }
 
@@ -252,7 +319,7 @@ pub struct AppConfig {
 }
 
 /// Resolves a runtime data file path using precedence:
-/// explicit override -> `STATE_DIRECTORY` -> `XDG_STATE_HOME` -> `$HOME/.local/state` -> `/var/lib/ddns-monitor`.
+/// explicit non-blank override -> `STATE_DIRECTORY` -> absolute `XDG_STATE_HOME` -> `$HOME/.local/state` -> `/var/lib/ddns-monitor`.
 pub fn resolve_data_file(
     explicit: Option<&Path>,
     state_dir: Option<&str>,
@@ -260,7 +327,9 @@ pub fn resolve_data_file(
     home: Option<&str>,
     filename: &str,
 ) -> PathBuf {
-    if let Some(path) = explicit {
+    // Why: ignore blank explicit overrides so empty/whitespace strings fall through
+    // to the next runtime directory instead of producing a bogus path.
+    if let Some(path) = explicit.filter(|p| !p.to_string_lossy().trim().is_empty()) {
         return path.to_path_buf();
     }
 
@@ -268,7 +337,9 @@ pub fn resolve_data_file(
         return PathBuf::from(dir).join(filename);
     }
 
-    if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty()) {
+    // Why: per the XDG Base Directory Specification, paths in XDG_STATE_HOME must
+    // be absolute; relative values must be ignored.
+    if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty() && Path::new(s).is_absolute()) {
         return PathBuf::from(xdg).join("ddns-monitor").join(filename);
     }
 
@@ -316,6 +387,12 @@ impl AppConfig {
         }
 
         for sub in &self.subscribers {
+            if sub.provider.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "Subscriber provider for domain '{}' cannot be empty",
+                    sub.domain
+                )));
+            }
             if sub.domain.trim().is_empty() {
                 return Err(ConfigError::Validation(
                     "Subscriber domain cannot be empty".to_string(),
@@ -329,23 +406,7 @@ impl AppConfig {
                     sub.domain
                 )));
             }
-            if let Some(ref argv) = sub.credentials_command
-                && (argv.is_empty() || argv[0].trim().is_empty())
-            {
-                return Err(ConfigError::Validation(format!(
-                    "Subscriber credentials_command for domain '{}' cannot be empty",
-                    sub.domain
-                )));
-            }
-            if sub.credentials_env.is_none()
-                && sub.credentials_file.is_none()
-                && sub.credentials_command.is_none()
-            {
-                return Err(ConfigError::Validation(format!(
-                    "Subscriber for domain '{}' must have credentials_env, credentials_file, or credentials_command",
-                    sub.domain
-                )));
-            }
+            sub.credential_source()?;
         }
 
         Ok(())

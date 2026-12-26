@@ -1,8 +1,137 @@
 use ddns_monitor::config::{AppConfig, CredentialSource, SubscriberConfig, resolve_data_file};
 use ddns_monitor::domain::errors::ConfigError;
 use std::fs;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+static TEMP_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    name: String,
+    previous: Option<std::ffi::OsString>,
+    // Why: keep the process-wide lock held until Drop completes so the prior env
+    // var value is restored/removed before another test can observe or mutate it.
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl EnvVarGuard {
+    fn set(name: String, value: &str) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os(&name);
+        unsafe {
+            std::env::set_var(&name, value);
+        }
+        Self {
+            name,
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(val) => unsafe {
+                std::env::set_var(&self.name, val);
+            },
+            None => unsafe {
+                std::env::remove_var(&self.name);
+            },
+        }
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn write(label: &str, contents: &str) -> Self {
+        let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ddns_monitor_test_{label}_{}_{id}.txt",
+            std::process::id()
+        ));
+        // Why: construct the guard before writing so a write error/panic still cleans up
+        // any partially created file.
+        let guard = Self { path };
+        fs::write(&guard.path, contents).expect("write temp credential file");
+        guard
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct PidFileGuard {
+    path: PathBuf,
+}
+
+impl PidFileGuard {
+    fn new(label: &str) -> Self {
+        let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ddns_monitor_test_{label}_{}_{id}.pid",
+            std::process::id()
+        ));
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        let mut tmp_path = self.path.as_os_str().to_owned();
+        tmp_path.push(".tmp");
+        if let Ok(raw) = fs::read_to_string(&self.path) {
+            let pid = raw.trim();
+            if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
+                // Why: terminate any background grandchild still holding stdout open even on
+                // panic so tests do not leak orphaned sleep processes; poll for exit instead
+                // of sleeping unconditionally, escalating to SIGKILL only if still alive.
+                let _ = std::process::Command::new("sh")
+                    .args(["-c", r#"kill -TERM "$1" 2>/dev/null || true"#, "sh", pid])
+                    .status();
+                let deadline = Instant::now() + Duration::from_millis(500);
+                let mut alive = true;
+                loop {
+                    let status = std::process::Command::new("sh")
+                        .args(["-c", r#"kill -0 "$1" 2>/dev/null"#, "sh", pid])
+                        .status();
+                    if !matches!(status, Ok(s) if s.success()) {
+                        alive = false;
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if alive {
+                    let _ = std::process::Command::new("sh")
+                        .args(["-c", r#"kill -KILL "$1" 2>/dev/null || true"#, "sh", pid])
+                        .status();
+                }
+            }
+        }
+        let _ = fs::remove_file(tmp_path);
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 #[test]
 fn test_parse_valid_toml_config() {
@@ -128,6 +257,288 @@ fn test_resolve_credential_from_command_nonzero_and_timeout() {
 }
 
 #[test]
+fn test_resolve_credential_from_command_allows_exact_64kib_stdout() {
+    // Why: stdout at the exact 64 KiB boundary (65_536 bytes) must succeed without
+    // triggering the oversized-output limit.
+    let chunk = "A".repeat(1024);
+    assert_eq!(chunk.len() * 64, 65_536);
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"i=0; while [ "$i" -lt 64 ]; do printf '%s' "$1"; i=$((i + 1)); done"#.to_string(),
+        "sh".to_string(),
+        chunk,
+    ]);
+
+    let val = src
+        .resolve(Duration::from_secs(2))
+        .expect("exact 65_536 byte stdout should succeed");
+    assert_eq!(val.len(), 65_536);
+}
+
+#[test]
+fn test_resolve_credential_from_command_rejects_oversized_stdout() {
+    // Why: stdout at 64 KiB + 1 (65_537 bytes) must be rejected without echoing any part
+    // of the secret payload or buffering unbounded output in memory.
+    let prefix = "secret-canary-";
+    let chunk = "A".repeat(1024);
+    let tail = "A".repeat(65_537 - prefix.len() - 63 * chunk.len());
+    assert_eq!(prefix.len() + 63 * chunk.len() + tail.len(), 65_537);
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"printf '%s' "$1"; i=0; while [ "$i" -lt 63 ]; do printf '%s' "$2"; i=$((i + 1)); done; printf '%s' "$3""#
+            .to_string(),
+        "sh".to_string(),
+        prefix.to_string(),
+        chunk,
+        tail,
+    ]);
+
+    match src.resolve(Duration::from_secs(2)) {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(
+                !msg.contains("secret-canary-"),
+                "error leaked canary: {msg}"
+            );
+            assert!(!msg.contains("AAAA"), "error leaked stdout payload: {msg}");
+            let lower = msg.to_lowercase();
+            assert!(
+                lower.contains("limit") || lower.contains("exceed") || lower.contains("too large"),
+                "expected size-limit message, got: {msg}"
+            );
+        }
+        Ok(val) => panic!(
+            "Expected Validation error for oversized stdout, got Ok (len={})",
+            val.len()
+        ),
+        other => panic!("Expected Validation error for oversized stdout, got: {other:?}"),
+    }
+}
+
+#[test]
+fn test_resolve_credential_from_command_oversized_stdout_precedes_nonzero_exit() {
+    // Why: once stdout exceeds 64 KiB, the size-limit error must take precedence over a
+    // non-zero exit status (e.g. SIGPIPE or exit 1).
+    let prefix = "secret-canary-";
+    let chunk = "A".repeat(1024);
+    let tail = "A".repeat(65_537 - prefix.len() - 63 * chunk.len());
+    assert_eq!(prefix.len() + 63 * chunk.len() + tail.len(), 65_537);
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"printf '%s' "$1"; i=0; while [ "$i" -lt 63 ]; do printf '%s' "$2"; i=$((i + 1)); done; printf '%s' "$3"; exit 1"#
+            .to_string(),
+        "sh".to_string(),
+        prefix.to_string(),
+        chunk,
+        tail,
+    ]);
+
+    match src.resolve(Duration::from_secs(2)) {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(
+                !msg.contains("secret-canary-"),
+                "error leaked canary: {msg}"
+            );
+            assert!(!msg.contains("AAAA"), "error leaked stdout payload: {msg}");
+            let lower = msg.to_lowercase();
+            assert!(
+                lower.contains("limit") || lower.contains("exceed") || lower.contains("too large"),
+                "expected size-limit message, got: {msg}"
+            );
+        }
+        Ok(val) => panic!(
+            "Expected Validation error for oversized stdout with exit 1, got Ok (len={})",
+            val.len()
+        ),
+        other => {
+            panic!("Expected Validation error for oversized stdout with exit 1, got: {other:?}")
+        }
+    }
+}
+
+#[test]
+fn test_resolve_credential_from_command_timeout_with_grandchild_holding_stdout() {
+    // Why: killing only the direct child leaves the background `sleep 5` grandchild
+    // holding fd 1 open, so a blocking `reader.join()` after `child.kill()` hangs for
+    // the full 5s instead of returning promptly on timeout.
+    let pid_guard = PidFileGuard::new("grandchild_timeout");
+    // Why: write the grandchild PID to a temp file and atomically rename into place so
+    // PidFileGuard::drop never observes a partially written PID.
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"sleep 5 & pid=$!; printf "%s" "$pid" > "$1.tmp" && mv "$1.tmp" "$1"; sleep 5"#
+            .to_string(),
+        "sh".to_string(),
+        pid_guard.path().to_string_lossy().into_owned(),
+    ]);
+
+    let start = Instant::now();
+    let res = src.resolve(Duration::from_millis(150));
+    let elapsed = start.elapsed();
+
+    match res {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(msg.contains("timed out"), "unexpected error message: {msg}");
+        }
+        other => panic!("Expected timeout Validation error, got: {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "timeout waited {elapsed:?} for grandchild holding stdout"
+    );
+}
+
+#[test]
+fn test_resolve_credential_from_command_normal_exit_with_grandchild_holding_stdout_times_out() {
+    // Why: if the direct child exits 0 while a background grandchild still holds fd 1
+    // open, a blocking `reader.join()` ignores the timeout and hangs until the grandchild
+    // exits (5s here).
+    let pid_guard = PidFileGuard::new("grandchild_normal_exit");
+    // Why: write the grandchild PID to a temp file and atomically rename into place so
+    // PidFileGuard::drop never observes a partially written PID.
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"sleep 5 & pid=$!; printf "%s" "$pid" > "$1.tmp" && mv "$1.tmp" "$1"; printf 'partial'; exit 0"#
+            .to_string(),
+        "sh".to_string(),
+        pid_guard.path().to_string_lossy().into_owned(),
+    ]);
+
+    let start = Instant::now();
+    let res = src.resolve(Duration::from_millis(150));
+    let elapsed = start.elapsed();
+
+    match res {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(msg.contains("timed out"), "unexpected error message: {msg}");
+        }
+        other => panic!("Expected timeout Validation error, got: {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "timeout waited {elapsed:?} for grandchild holding stdout after exit 0"
+    );
+}
+
+#[test]
+fn test_resolve_credential_from_env_rejects_control_chars_without_leak() {
+    // Why: leading/trailing whitespace and a single trailing newline are accepted
+    // (covered by existing tests), whereas embedded newlines, CR, or control chars
+    // risk header injection / malformed secrets and must fail without leaking values.
+    let pid = std::process::id();
+    let cases = [
+        ("newline", "secret-canary-env-nl-1\nsecret-canary-env-nl-2"),
+        ("cr", "secret-canary-env-cr-1\rsecret-canary-env-cr-2"),
+        (
+            "bel",
+            "secret-canary-env-bel-1\u{0007}secret-canary-env-bel-2",
+        ),
+    ];
+
+    for (label, value) in cases {
+        let var_name = format!("DDNS_TEST_CTRL_ENV_{label}_{pid}");
+        let _guard = EnvVarGuard::set(var_name.clone(), value);
+        let src = CredentialSource::Env(var_name);
+
+        match src.resolve(Duration::from_secs(2)) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    !msg.contains("secret-canary"),
+                    "env {label} error leaked secret: {msg}"
+                );
+                assert!(
+                    msg.to_lowercase().contains("control"),
+                    "expected control-char rejection reason for env {label}, got: {msg}"
+                );
+            }
+            Ok(val) => panic!(
+                "Expected Validation error for env {label}, got Ok (len={})",
+                val.len()
+            ),
+            other => panic!("Expected Validation error for env {label}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_resolve_credential_from_file_rejects_control_chars_without_leak() {
+    // Why: embedded CR/LF or control characters in secret files must be rejected
+    // without echoing file contents, while surrounding whitespace remains valid.
+    let cases = [
+        (
+            "newline",
+            "secret-canary-file-nl-1\nsecret-canary-file-nl-2\n",
+        ),
+        ("cr", "secret-canary-file-cr-1\rsecret-canary-file-cr-2\n"),
+        (
+            "bel",
+            "secret-canary-file-bel-1\u{0007}secret-canary-file-bel-2\n",
+        ),
+    ];
+
+    for (label, contents) in cases {
+        let guard = TempFileGuard::write(&format!("ctrl_file_{label}"), contents);
+        let src = CredentialSource::File(guard.path().to_path_buf());
+
+        match src.resolve(Duration::from_secs(2)) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    !msg.contains("secret-canary"),
+                    "file {label} error leaked secret: {msg}"
+                );
+                assert!(
+                    msg.to_lowercase().contains("control"),
+                    "expected control-char rejection reason for file {label}, got: {msg}"
+                );
+            }
+            Ok(val) => panic!(
+                "Expected Validation error for file {label}, got Ok (len={})",
+                val.len()
+            ),
+            other => panic!("Expected Validation error for file {label}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_resolve_credential_from_command_rejects_control_chars_without_leak() {
+    // Why: embedded CR/LF or control characters in command stdout must be rejected
+    // without echoing stdout contents, while surrounding whitespace remains valid.
+    let cases = [
+        ("newline", "printf 'secret-canary-1\\nsecret-canary-2\\n'"),
+        ("cr", "printf 'secret-canary-1\\rsecret-canary-2\\n'"),
+        ("bel", "printf 'secret-canary-1\\007secret-canary-2\\n'"),
+    ];
+
+    for (label, script) in cases {
+        let src =
+            CredentialSource::Command(vec!["sh".to_string(), "-c".to_string(), script.to_string()]);
+
+        match src.resolve(Duration::from_secs(2)) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    !msg.contains("secret-canary"),
+                    "command {label} error leaked secret: {msg}"
+                );
+                assert!(
+                    msg.to_lowercase().contains("control"),
+                    "expected control-char rejection reason for command {label}, got: {msg}"
+                );
+            }
+            Ok(val) => panic!(
+                "Expected Validation error for command {label}, got Ok (len={})",
+                val.len()
+            ),
+            other => panic!("Expected Validation error for command {label}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn test_validation_rejects_empty_zone_and_empty_command() {
     let bad_zone = r#"
 [ip_providers]
@@ -157,6 +568,325 @@ credentials_command = []
         ConfigError::Validation(msg) => assert!(msg.contains("credentials_command")),
         other => panic!("Unexpected error: {:?}", other),
     }
+}
+
+#[test]
+fn test_validation_rejects_blank_provider() {
+    for provider in ["", "   "] {
+        let toml_data = format!(
+            r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "{provider}"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#
+        );
+
+        match AppConfig::from_toml(&toml_data) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("provider"),
+                    "expected 'provider' in error for {provider:?}, got: {msg}"
+                );
+            }
+            other => panic!("Expected Validation error for provider {provider:?}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_blank_credentials_env_without_shadowing() {
+    // Why: blank credentials_env is a misconfiguration and must fail loudly rather than
+    // silently falling through to or shadowing a fallback credential source.
+    let fallbacks = [
+        ("alone", ""),
+        ("with_file", r#"credentials_file = "/run/secrets/cf""#),
+        ("with_command", r#"credentials_command = ["echo", "tok"]"#),
+    ];
+
+    for env_val in ["", "   "] {
+        for (label, fallback_line) in fallbacks {
+            let toml_data = format!(
+                r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "{env_val}"
+{fallback_line}
+"#
+            );
+
+            match AppConfig::from_toml(&toml_data) {
+                Err(ConfigError::Validation(msg)) => {
+                    assert!(
+                        msg.contains("credentials_env"),
+                        "expected 'credentials_env' for {env_val:?}/{label}, got: {msg}"
+                    );
+                }
+                other => panic!(
+                    "Expected Validation error for credentials_env {env_val:?}/{label}, got: {other:?}"
+                ),
+            }
+        }
+
+        let sub = SubscriberConfig {
+            provider: "cloudflare".to_string(),
+            domain: "ssh.example.com".to_string(),
+            zone: None,
+            credentials_env: Some(env_val.to_string()),
+            credentials_file: Some(PathBuf::from("/run/secrets/cf")),
+            credentials_command: None,
+        };
+        match sub.credential_source() {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("credentials_env"),
+                    "expected 'credentials_env' from credential_source for {env_val:?}, got: {msg}"
+                );
+            }
+            other => panic!(
+                "Expected Validation error from credential_source for {env_val:?}, got: {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_blank_credentials_file_without_shadowing() {
+    // Why: blank credentials_file is a misconfiguration and must fail loudly rather than
+    // silently falling through to or shadowing credentials_command.
+    let fallbacks = [
+        ("alone", ""),
+        ("with_command", r#"credentials_command = ["echo", "tok"]"#),
+    ];
+
+    for file_val in ["", "   "] {
+        for (label, fallback_line) in fallbacks {
+            let toml_data = format!(
+                r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_file = "{file_val}"
+{fallback_line}
+"#
+            );
+
+            match AppConfig::from_toml(&toml_data) {
+                Err(ConfigError::Validation(msg)) => {
+                    assert!(
+                        msg.contains("credentials_file"),
+                        "expected 'credentials_file' for {file_val:?}/{label}, got: {msg}"
+                    );
+                }
+                other => panic!(
+                    "Expected Validation error for credentials_file {file_val:?}/{label}, got: {other:?}"
+                ),
+            }
+        }
+
+        let sub = SubscriberConfig {
+            provider: "cloudflare".to_string(),
+            domain: "ssh.example.com".to_string(),
+            zone: None,
+            credentials_env: None,
+            credentials_file: Some(PathBuf::from(file_val)),
+            credentials_command: Some(vec!["echo".to_string(), "tok".to_string()]),
+        };
+        match sub.credential_source() {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("credentials_file"),
+                    "expected 'credentials_file' from credential_source for {file_val:?}, got: {msg}"
+                );
+            }
+            other => panic!(
+                "Expected Validation error from credential_source for {file_val:?}, got: {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_blank_credentials_file_with_valid_env() {
+    // Why: every configured credential field must be validated even when a higher-precedence
+    // source (credentials_env) is valid, in both AppConfig::from_toml and
+    // SubscriberConfig::credential_source().
+    for file_val in ["", "   "] {
+        let toml_data = format!(
+            r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+credentials_file = "{file_val}"
+"#
+        );
+        match AppConfig::from_toml(&toml_data) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("credentials_file"),
+                    "expected 'credentials_file' for valid env + blank file {file_val:?}, got: {msg}"
+                );
+            }
+            other => panic!(
+                "Expected Validation error for valid env + blank file {file_val:?}, got: {other:?}"
+            ),
+        }
+
+        let sub = SubscriberConfig {
+            provider: "cloudflare".to_string(),
+            domain: "ssh.example.com".to_string(),
+            zone: None,
+            credentials_env: Some("CF_API_TOKEN".to_string()),
+            credentials_file: Some(PathBuf::from(file_val)),
+            credentials_command: None,
+        };
+        match sub.credential_source() {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("credentials_file"),
+                    "expected 'credentials_file' from credential_source for valid env + blank file {file_val:?}, got: {msg}"
+                );
+            }
+            other => panic!(
+                "Expected Validation error from credential_source for valid env + blank file {file_val:?}, got: {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_blank_or_whitespace_credentials_command() {
+    // Why: empty or whitespace-only command argv[0] entries must be rejected whether alone
+    // or paired with a higher-precedence credential source, in both AppConfig::from_toml
+    // and SubscriberConfig::credential_source().
+    let blank_commands: &[(&str, &str, &[&str])] = &[
+        ("empty_vec", "[]", &[]),
+        ("empty_elem", r#"[""]"#, &[""]),
+        ("whitespace_elem", r#"["   "]"#, &["   "]),
+    ];
+    let higher_precedence = [
+        (
+            "with_env",
+            r#"credentials_env = "CF_API_TOKEN""#,
+            Some("CF_API_TOKEN"),
+            None,
+        ),
+        (
+            "with_file",
+            r#"credentials_file = "/run/secrets/cf""#,
+            None,
+            Some("/run/secrets/cf"),
+        ),
+        ("alone", "", None, None),
+    ];
+
+    for (cmd_label, cmd_toml, cmd_argv) in blank_commands {
+        for (hp_label, hp_toml, env_opt, file_opt) in higher_precedence {
+            let toml_data = format!(
+                r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+{hp_toml}
+credentials_command = {cmd_toml}
+"#
+            );
+            match AppConfig::from_toml(&toml_data) {
+                Err(ConfigError::Validation(msg)) => {
+                    assert!(
+                        msg.contains("credentials_command"),
+                        "expected 'credentials_command' for {hp_label}/{cmd_label}, got: {msg}"
+                    );
+                }
+                other => {
+                    panic!("Expected Validation error for {hp_label}/{cmd_label}, got: {other:?}")
+                }
+            }
+
+            let sub = SubscriberConfig {
+                provider: "cloudflare".to_string(),
+                domain: "ssh.example.com".to_string(),
+                zone: None,
+                credentials_env: env_opt.map(str::to_string),
+                credentials_file: file_opt.map(PathBuf::from),
+                credentials_command: Some(cmd_argv.iter().map(|s| (*s).to_string()).collect()),
+            };
+            match sub.credential_source() {
+                Err(ConfigError::Validation(msg)) => {
+                    assert!(
+                        msg.contains("credentials_command"),
+                        "expected 'credentials_command' from credential_source for {hp_label}/{cmd_label}, got: {msg}"
+                    );
+                }
+                other => panic!(
+                    "Expected Validation error from credential_source for {hp_label}/{cmd_label}, got: {other:?}"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn test_resolve_data_file_ignores_relative_xdg_state_home() {
+    // Why: per the XDG Base Directory Specification, all paths set in environment
+    // variables like XDG_STATE_HOME must be absolute; relative paths must be ignored.
+    assert_eq!(
+        resolve_data_file(
+            None,
+            None,
+            Some("relative/state"),
+            Some("/home/u"),
+            "state.json"
+        ),
+        Path::new("/home/u/.local/state/ddns-monitor/state.json")
+    );
+    assert_eq!(
+        resolve_data_file(None, None, Some("./state"), None, "history.jsonl"),
+        Path::new("/var/lib/ddns-monitor/history.jsonl")
+    );
+}
+
+#[test]
+fn test_resolve_data_file_ignores_blank_explicit_path() {
+    // Why: an empty or whitespace-only explicit path override should fall through to
+    // the next configured runtime directory instead of producing a bogus path.
+    assert_eq!(
+        resolve_data_file(
+            Some(Path::new("")),
+            Some("/svc/state"),
+            Some("/xdg/state"),
+            Some("/home/u"),
+            "state.json"
+        ),
+        Path::new("/svc/state/state.json")
+    );
+    assert_eq!(
+        resolve_data_file(
+            Some(Path::new("   ")),
+            None,
+            Some("/xdg/state"),
+            Some("/home/u"),
+            "history.jsonl"
+        ),
+        Path::new("/xdg/state/ddns-monitor/history.jsonl")
+    );
 }
 
 #[test]
