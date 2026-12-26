@@ -7,6 +7,7 @@ use crate::config::{CredentialSource, DEFAULT_CREDENTIAL_TIMEOUT};
 use crate::domain::errors::UpdateError;
 use crate::domain::traits::DdnsUpdater;
 
+/// Default base URL for the Cloudflare v4 API.
 pub const DEFAULT_CLOUDFLARE_BASE_URL: &str = "https://api.cloudflare.com/client/v4";
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +70,10 @@ pub struct CloudflareUpdater {
 }
 
 impl CloudflareUpdater {
+    /// Creates an updater targeting [`DEFAULT_CLOUDFLARE_BASE_URL`].
+    ///
+    /// `timeout` governs HTTP requests; credential command resolution uses
+    /// [`DEFAULT_CREDENTIAL_TIMEOUT`] (15s).
     pub fn new(
         domain: &str,
         zone: &str,
@@ -84,6 +89,11 @@ impl CloudflareUpdater {
         )
     }
 
+    /// Creates an updater targeting a custom API `base_url`.
+    ///
+    /// Trims leading/trailing whitespace from `domain` and `zone`, and strips
+    /// trailing slashes from `base_url`. `timeout` governs HTTP requests;
+    /// credential command resolution uses [`DEFAULT_CREDENTIAL_TIMEOUT`] (15s).
     pub fn with_base_url<S: Into<String>>(
         domain: &str,
         zone: &str,
