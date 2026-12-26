@@ -143,7 +143,7 @@ HistoryEntry
 flowchart TD
     S([START]) --> LD[Load MonitorState]
     LD --> IP[Discover WAN IP\nRound-robin provider]
-    IP -->|All fail| XF([EXIT 1])
+    IP -->|All fail| XF([EXIT 75])
     IP -->|Success| CMP{IP == last_ip?}
     CMP -->|Same| ROT[Save rotation index]
     ROT --> X0([EXIT 0])
@@ -188,7 +188,7 @@ credentials_env = "DYNU_PASSWORD_2"
 # [[subscribers]]
 # provider = "cloudflare"
 # domain = "example.com"
-# zone_id = "..."
+# zone = "example.com"
 ```
 
 > [!NOTE]
@@ -321,7 +321,7 @@ Replace `dynu.nix` with a new module that:
 *Make it usable on Debian/Arch/etc.*
 
 - [x] XDG config dir fallback (`~/.config/ddns-monitor/`)
-- [x] State dir fallback (`~/.local/share/ddns-monitor/` or `/var/lib/ddns-monitor/`)
+- [x] State dir fallback (`$XDG_STATE_HOME/ddns-monitor/` / `~/.local/state/ddns-monitor/` or `/var/lib/ddns-monitor/`)
 - [ ] `systemd.service` unit file (generic, for non-NixOS install)
 - [ ] Install instructions for manual systemd setup
 
@@ -329,7 +329,7 @@ Replace `dynu.nix` with a new module that:
 
 ### Phase 10 — Additional Providers *(stretch)*
 
-- [ ] `CloudflareUpdater`
+- [x] `CloudflareUpdater`
 - [ ] `DuckDNSUpdater`
 - [ ] Provider auto-detection from config `provider =` field
 - [ ] Consider: compile-time feature flags per provider

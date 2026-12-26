@@ -20,7 +20,7 @@ changed and other providers could accept the update.
   (fan-out to multiple DDNS provider plugins).
 - Stores the last-known-good IP locally and skips updates when nothing has changed.
 - Supports **Cloudflare** (native v4 `PATCH`, preserving per-record `proxied` and `ttl`) and **Dynu**.
-- Resolves credentials **lazily** only when an update or `--check` actually runs (`env`, `file`, or direct argv `command` — no shell).
+- For **Cloudflare**, resolves credentials **lazily** only when an update or `--check` actually runs (`env`, `file`, or direct argv `command` — no shell) and performs remote `--check` verification. **Dynu** resolves credentials eagerly at startup and has no remote `--check` (skipped with an explicit log message).
 - Exits `75` (`EX_TEMPFAIL`) on transient/offline failures so systemd timers don't scream on brief outages.
 - Runs as a systemd oneshot timer or plain cron job, consuming no resources between invocations.
 
@@ -67,7 +67,7 @@ credentials_file = "/etc/ddns-monitor/dynu.secret"
 
 > **Never store plaintext credentials in `config.toml`.** Use `credentials_command`, `credentials_file`, or `credentials_env`.
 
-Verify credentials and DNS records without mutating anything:
+Verify credentials and DNS records without mutating anything (`--check` performs remote verification for `cloudflare` only; `dynu` is skipped with a log message, and an empty `subscribers = []` list logs that no subscribers are configured and exits `0`):
 
 ```bash
 ./target/release/ddns-monitor --check --config ~/.config/ddns-monitor/config.toml
@@ -81,7 +81,7 @@ Run once (or schedule via cron / systemd timer):
 
 ### Runtime Files & Exit Codes
 
-- **State & history precedence**: explicit `state_path`/`history_path` → `STATE_DIRECTORY` → `$XDG_STATE_HOME/ddns-monitor/` → `$HOME/.local/state/ddns-monitor/` → `/var/lib/ddns-monitor/`.
+- **State & history precedence**: explicit `state_path`/`history_path` → `STATE_DIRECTORY` → `$XDG_STATE_HOME/ddns-monitor/` → `$HOME/.local/state/ddns-monitor/` → `/var/lib/ddns-monitor/` (relative `XDG_STATE_HOME` values and blank explicit overrides are ignored).
 - **Exit codes**:
   - `0`: Updated, no change, or `--check` passed.
   - `1`: Configuration, authentication, or update failure.
@@ -96,7 +96,7 @@ Prerequisites: Nix with flakes enabled (or a local Rust toolchain).
 ```bash
 nix develop        # Enter dev shell (rust-overlay + nextest + audit; enables .githooks)
 cargo test         # Run unit and mockito integration tests
-nix flake check    # Run sandboxed cargo test using plain nixpkgs rustPlatform
+nix flake check    # Run sandboxed cargo test and nixos-module check using plain nixpkgs rustPlatform
 nix build          # Build release binary
 ```
 
@@ -132,7 +132,8 @@ All infrastructure dependencies (HTTP, filesystem, state, history) sit behind tr
 Import `nixosModules.default` and configure `services.ddns-monitor`:
 
 - Exposes `zone`, `credentialsFile`, `credentialsEnv`, and `credentialsCommand` on `services.ddns-monitor.subscribers`.
-- Uses `StateDirectory = "ddns-monitor"` and `LoadCredential` (when `credentialsFile` is set).
+- Uses `StateDirectory = "ddns-monitor"`, `LoadCredential` keyed on `${provider}-${domain}.secret` (when `credentialsFile` is set, avoiding collisions when multiple providers share a domain), and `SuccessExitStatus = [ 75 ]` (matching `EX_TEMPFAIL`).
+- Hardens the unit with `ProtectHome = true` by default — `credentialsCommand` executables must use absolute paths (systemd runs with a minimal `PATH`), and keys must live outside `/root` and `/home` (e.g. `/run/secrets` / `LoadCredential`) or override `systemd.services.ddns-monitor.serviceConfig.ProtectHome = lib.mkForce false;`.
 - Runs as a oneshot systemd timer (`interval = "30min"`, `onBootSec = "5min"` defaults).
 
 ---
@@ -142,7 +143,7 @@ Import `nixosModules.default` and configure `services.ddns-monitor`:
 1. `last_ip` = the IP from the last fully successful fan-out (all subscribers succeeded).
 2. Discovering an IP does **not** update `last_ip`.
 3. A partial or total update failure leaves `last_ip` unchanged.
-4. No DDNS API calls run when the discovered IP matches `last_ip` (and credentials are resolved lazily, so `credentials_command` is skipped on unchanged IPs).
+4. No DDNS API calls run when the discovered IP matches `last_ip` (for `cloudflare`, credentials are also resolved lazily, so `credentials_command` is skipped on unchanged IPs; `dynu` currently resolves credentials eagerly at startup).
 5. Cloudflare `PATCH` sends only `{"content": "<ip>"}`, preserving `proxied` and `ttl`.
 6. Cloudflare lookup requires `result.len() == 1` for both zone and `A` record (never auto-creates or guesses).
 7. IPv4-only (`AAAA` / IPv6 records are untouched).
