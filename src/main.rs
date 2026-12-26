@@ -185,14 +185,29 @@ fn main() {
     }
 
     if cli.check_mode {
+        // Why: empty subscriber lists and providers without remote verification (e.g. dynu)
+        // must report explicit empty/skip messages instead of misleading "passed" counts.
+        if updaters.is_empty() {
+            log::info!("No subscribers configured; nothing to check.");
+            std::process::exit(0);
+        }
+
+        let mut passed = 0usize;
+        let mut skipped = 0usize;
         let mut total_failures = 0usize;
         let mut network_failures = 0usize;
 
         for updater in &updaters {
             let name = updater.name().to_string();
+            if !updater.supports_check() {
+                log::info!("Check skipped for '{}' (no remote check supported)", name);
+                skipped += 1;
+                continue;
+            }
             match updater.check() {
                 Ok(()) => {
                     log::info!("Check succeeded for '{}'", name);
+                    passed += 1;
                 }
                 Err(UpdateError::NetworkError { provider, details }) => {
                     log::error!(
@@ -213,7 +228,11 @@ fn main() {
         }
 
         if total_failures == 0 {
-            log::info!("All {} subscriber check(s) passed.", updaters.len());
+            if skipped == 0 {
+                log::info!("All {} subscriber check(s) passed.", passed);
+            } else {
+                log::info!("Check complete: {} passed, {} skipped.", passed, skipped);
+            }
             std::process::exit(0);
         } else if network_failures == total_failures {
             std::process::exit(EX_TEMPFAIL);
