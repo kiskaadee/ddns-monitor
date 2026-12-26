@@ -1,375 +1,64 @@
-# ddns-monitor — Project ROADMAP
+# ddns-monitor — Roadmap
 
-> [!NOTE]
-> This document supersedes the `dynu-monitor` README. The project is being renamed and
-> broadened from a single-provider Dynu wrapper into a generic, provider-agnostic DDNS
-> monitor with a plugin architecture.
+Intentional future trajectory and completed milestone log. For the current system design, see [ARCHITECTURE.md](ARCHITECTURE.md); for rationale behind key trade-offs, see [docs/adr/](docs/adr/).
 
 ---
 
-## What Already Exists
+## Current Direction
 
-| File | What it does |
-|---|---|
-| [`nixos/scripts/monitor.py`](file:///home/kiskaadee/Homelab/Core/nixos/scripts/monitor.py) | Python prototype — round-robins IP providers, compares to history, fires `ddclient` |
-| [`nixos/modules/dynu.nix`](file:///home/kiskaadee/Homelab/Core/nixos/modules/dynu.nix) | NixOS module wiring monitor.py + ddclient + sops secrets via systemd oneshot timer |
-| [`src/main.rs`](file:///home/kiskaadee/Projects/active/ddns-monitor/src/main.rs) | Rust scaffold — placeholder `main()` |
-| [`src/models.rs`](file:///home/kiskaadee/Projects/active/ddns-monitor/src/models.rs) | Draft structs: `MonitorState`, `IpDiscoveryResult` (syntax error present) |
-| `README.md` | Architecture blueprint for a single-provider Rust rewrite (good bones, narrower scope) |
-
-**Root cause of today's outage:** Dynu API went down (data corruption incident). The monitor
-currently couples the IP-check layer *and* the update-submission layer to a single provider
-ecosystem. If Dynu is unreachable, the entire update chain breaks regardless of what the IP
-checkers report.
+Finish hardening the `v0.2: Cloudflare MVP` milestone test suite, verify live deployment on NixOS, and keep the core small and dependency-light before adding additional DDNS providers.
 
 ---
 
-## Motivation for the Redesign
+## Near Term (`v0.2: Cloudflare MVP`)
 
-The Python script already solves the **IP-detection** problem well. What it lacks is:
-
-1. **Provider independence for updates** — it delegates to `ddclient`, which is Dynu-specific.
-2. **Fan-out** — one IP change must notify *all* configured domains, possibly across different
-   DDNS providers or multiple accounts on the same provider.
-3. **Resilience** — if one DDNS provider is down, others should still be notified.
-4. **NixOS portability + non-FSH Linux support** — the binary should be usable on both.
-5. **No runtime Python dep** — a statically linked Rust binary compiles cleanly into a
-   Nix derivation and works on non-NixOS systems without a Python interpreter.
-
----
-
-## Target Architecture
-
-```mermaid
-flowchart TD
-    A["main.rs\nComposition Root"] --> B["IpMonitorService\nApplication Logic"]
-    B --> C["IpResolver\nRound-Robin IP Check"]
-    B --> D["StateRepository\nJSON State"]
-    B --> E["NotificationBus\nFan-out dispatcher"]
-    E --> F1["DynuPlugin\nDDNS Updater"]
-    E --> F2["CloudflarePlugin\nDDNS Updater"]
-    E --> F3["«future»\nAny provider"]
-    C --> G1["api.ipify.org"]
-    C --> G2["ifconfig.me"]
-    C --> G3["icanhazip.com"]
-    D --> H["~/.config/ddns-monitor/state.json\nor /var/lib/ddns-monitor/"]
-    B --> I["HistoryRepository\nJSONL audit log"]
-```
-
-### Separation of Concerns
-
-| Layer | Responsibility | Knows about |
-|---|---|---|
-| **IpMonitorService** | Orchestration & decisions | Traits only |
-| **IpResolver** | WAN IP discovery + rotation | HTTP |
-| **StateRepository** | Persisted last-known-good IP | JSON / fs |
-| **NotificationBus** | Fan-out to all subscribers | Vec of `DdnsUpdater` |
-| **DdnsUpdater trait** | Contract for one provider plugin | Nothing external |
-| **DynuUpdater** | Dynu HTTP API v2 | reqwest |
-| **CloudflareUpdater** | Cloudflare DNS API | reqwest |
-| **HistoryRepository** | Append-only audit trail | JSONL / fs |
+- [ ] **Close Issue [#4](https://github.com/kiskaadee/ddns-monitor/issues/4)** (`test: add --check CLI seam and harden test suite`):
+  - Add a mockable base-URL test seam for `--check` exit codes (`0`, `1`, `75`) and mixed `cloudflare` + `dynu` summary (`Check complete: 1 passed, 1 skipped.`).
+  - Eliminate remaining pre-existing `unsafe` env-var mutation (`tests/cloudflare_plugin_test.rs`, `tests/cli_test.rs`, and `test_resolve_credential_from_env` → `ENV_LOCK`).
+  - Expand Cloudflare `PATCH`/error/redaction coverage and add a seam covering `InvalidProxyUrl` / `RequireHttpsOnly` / `TlsRequired`.
+  - Add end-to-end `NoChange` lazy-credential test, replace hardcoded `/tmp` paths with RAII temp dirs, and split compound `_and_` tests.
+  - Evaluate aligning `DynuUpdater::name()` with `dynu:<domain>`.
+- [ ] **Live homelab smoke test**: Run `ddns-monitor --check` against live Cloudflare credentials (`RV-06`) and complete NixOS cutover retiring legacy Dynu/ad-hoc DDNS scripts.
+- [ ] **Tag `v0.2.0`**: Bump crate/flake/module versions from `0.1.0` once `#4` and the live smoke test are complete.
 
 ---
 
-## Core Entities
+## Medium Term
 
-### MonitorState
-```text
-MonitorState
-├── last_provider_index: Option<usize>   -- which IP-check provider goes next
-└── last_ip: Option<Ipv4Addr>           -- IP from last *fully successful* update round
-```
-`last_ip` advances only when **every** subscriber in the notification bus reports success.
+- [ ] **`DuckDNSUpdater` plugin** — Class A contract spec verified in [docs/contracts/class-a-duckdns.md](docs/contracts/class-a-duckdns.md).
+- [ ] **`NoIpUpdater` plugin** — Class A contract spec verified in [docs/contracts/class-a-noip.md](docs/contracts/class-a-noip.md).
+- [ ] **Generic non-NixOS systemd unit** — Ship a ready-to-copy `ddns-monitor.service` / `ddns-monitor.timer` pair alongside cron instructions.
+- [ ] **Lazy credential resolution for `DynuUpdater`** — Align `dynu` with `cloudflare`'s lazy `CredentialSource` model.
 
 ---
 
-### DdnsUpdater (trait — the plugin contract)
-```text
-DdnsUpdater
-├── name() -> &str
-└── update(ip: Ipv4Addr) -> Result<(), UpdateError>
-```
-All provider-specific HTTP, auth, and retry logic lives behind this trait.
+## Future / Exploratory
+
+- Static `musl` release binaries for non-NixOS Linux distributions.
+- Compile-time Cargo feature flags per provider plugin if the provider count grows.
+- Per-subscriber `last_ip` advancement (only if all-or-nothing retries in [ADR-0001](docs/adr/0001-all-or-nothing-last-ip.md) cause real operational noise).
+- Cloudflare `zone_id` or `proxied: Option<bool>` overrides (only if required by restricted tokens or declarative proxy management — currently YAGNI per [ADR-0002](docs/adr/0002-cloudflare-zone-only-patch.md)).
 
 ---
 
-### SubscriberConfig (from config file or NixOS options)
-```text
-SubscriberConfig
-├── provider: String       -- "dynu" | "cloudflare" | ...
-├── domain: String
-└── credentials: ...       -- per-provider fields
-```
+## Explicitly Out of Scope
+
+- GUI or web API
+- IPv6 / `AAAA` record management
+- Async networking runtime (synchronous `ureq` fits a oneshot binary)
+- Hot config reloading or concurrent provider fan-out
+- Embedded database or built-in authentication layer
 
 ---
 
-### IpDiscoveryResult
-```text
-IpDiscoveryResult
-├── ip: Ipv4Addr
-├── provider: String       -- which checker responded
-└── provider_index: usize  -- for rotation persistence
-```
-
----
-
-### HistoryEntry
-```text
-HistoryEntry
-├── timestamp: DateTime<Utc>
-├── ip: Ipv4Addr
-├── subscribers: Vec<SubscriberResult>  -- one record per provider
-└── overall_status: "success" | "partial" | "failed"
-```
-
----
-
-## Update Semantics
-
-> [!IMPORTANT]
-> **Partial success rule:** if 3 of 4 subscribers succeed and 1 fails, `last_ip` is **not**
-> updated. The next cycle will retry all subscribers. This is conservative: a transient
-> failure on one subscriber won't cause the other three to re-update unnecessarily on
-> subsequent cycles because `last_ip` hasn't advanced.
->
-> This is a deliberate trade-off. An alternative (advance `last_ip` per-subscriber) is more
-> complex and deferred to a future enhancement.
-
----
-
-## Core Workflow
-
-```mermaid
-flowchart TD
-    S([START]) --> LD[Load MonitorState]
-    LD --> IP[Discover WAN IP\nRound-robin provider]
-    IP -->|All fail| XF([EXIT 75])
-    IP -->|Success| CMP{IP == last_ip?}
-    CMP -->|Same| ROT[Save rotation index]
-    ROT --> X0([EXIT 0])
-    CMP -->|Different or first run| FAN[Fan-out to all subscribers]
-    FAN --> RES{All succeeded?}
-    RES -->|Yes| UPD[Update last_ip\nPersist state\nLog success]
-    UPD --> X0
-    RES -->|Partial or all failed| LOG[Log partial/failure\nKeep last_ip unchanged]
-    LOG --> X1([EXIT 1])
-```
-
----
-
-## Configuration
-
-The service should accept configuration from two sources, in priority order:
-
-1. **NixOS module options** (declarative, build-time)
-2. **`~/.config/ddns-monitor/config.toml`** (runtime, for non-NixOS)
-
-```toml
-# Example config.toml
-[ip_providers]
-urls = [
-    "https://api.ipify.org",
-    "https://ifconfig.me/ip",
-    "https://icanhazip.com",
-]
-timeout_secs = 5
-
-[[subscribers]]
-provider = "dynu"
-domain = "roadtotech.me"
-credentials_env = "DYNU_PASSWORD"   # or path to a secrets file
-
-[[subscribers]]
-provider = "dynu"
-domain = "backupserver.me"
-credentials_env = "DYNU_PASSWORD_2"
-
-# Cloudflare example
-# [[subscribers]]
-# provider = "cloudflare"
-# domain = "example.com"
-# zone = "example.com"
-```
-
-> [!NOTE]
-> Credentials should never be stored in the config file in plaintext. On NixOS, sops-nix
-> provides secrets via environment or file. On non-NixOS, the binary accepts env var names
-> or secret-file paths.
-
----
-
-## NixOS Integration Target
-
-Replace `dynu.nix` with a new module that:
-
-- Builds `ddns-monitor` as a Nix derivation (native Rust build)
-- Exposes `services.ddns-monitor.subscribers` as a list of NixOS option sets
-- Injects credentials from `sops.secrets` via systemd `LoadCredential`
-- Runs as a oneshot systemd timer (same 30-minute cadence, configurable)
-- **Does not depend on `ddclient`** — the binary calls provider APIs directly
-
----
-
-## Implementation Phases
-
-### Phase 0 — Cleanup & Rename *(Completed)*
-- [x] Fix syntax error in `models.rs`
-- [x] Rename crate from `dynu-monitor` to `ddns-monitor` in `Cargo.toml`
-- [x] Add `Cargo.toml` dependencies: `serde`, `serde_json`, `toml`, `ureq` (rustls), `thiserror`
-- [x] Stub out module tree: `domain/`, `infra/`, `config.rs`, `plugins/`
-
----
-
-### Phase 1 — Domain Layer *(Completed)*
-*No external dependencies. Pure Rust types and logic.*
-
-- [x] `MonitorState` with correct types (`Option<Ipv4Addr>`, `Option<usize>`)
-- [x] `IpDiscoveryResult`
-- [x] `HistoryEntry` + `SubscriberResult`
-- [x] IPv4 public-address validation (RFC-compliant)
-- [x] Provider rotation logic (next index from state)
-- [x] `DdnsUpdater` trait
-- [x] `UpdateError` enum with `thiserror`
-- [x] Unit tests: rotation, validation, state transitions
-
-**Learning targets:** structs, enums, `Option<T>`, traits, `Result<T, E>`, unit tests
-
----
-
-### Phase 2 — Configuration *(Completed)*
-*Parse config file and build subscriber list.*
-
-- [x] `Config` struct with `serde` + `toml`
-- [x] `SubscriberConfig` with per-provider credential resolution (env var → file → error)
-- [x] NixOS module integration stubs (paths, env vars, state dir)
-- [x] Unit tests: config parsing, credential resolution errors
-
-**Learning targets:** `serde`, generics, `Result` propagation with `?`
-
----
-
-### Phase 3 — Application Service *(Completed)*
-*Wire domain + config into orchestration logic.*
-
-- [x] `IpMonitorService` struct taking trait objects
-- [x] Full workflow (load → discover → compare → fan-out → persist → log)
-- [x] In-memory fake implementations for all trait dependencies
-- [x] Integration-style unit tests: no HTTP, no fs, no systemd
-
-**Learning targets:** dependency injection via traits, `Box<dyn Trait>`, borrowing, lifetime basics
-
----
-
-### Phase 4 — IP Resolution (HTTP) *(Completed)*
-*Real network calls.*
-
-- [x] `HttpIpResolver` using synchronous `ureq` (bundled rustls)
-- [x] Timeout configuration
-- [x] Provider fallback loop
-- [x] Address validation on response
-- [x] Unit tests: mock server with `mockito`
-
-**Learning targets:** HTTP clients, blocking async in Rust, error propagation
-
----
-
-### Phase 5 — State & History (Filesystem) *(Completed)*
-*Persistent JSON state and JSONL audit log.*
-
-- [x] `JsonStateRepository`: atomic write (write-to-tmp → rename)
-- [x] `JsonlHistoryRepository`: append-only writes
-- [x] State directory creation (respects `StateDirectory=` systemd or XDG on non-NixOS)
-- [x] Unit tests: serialization round-trips, atomic write behavior
-
-**Learning targets:** file I/O, `serde_json`, atomic FS patterns
-
----
-
-### Phase 6 — Dynu Plugin *(Completed)*
-*First real DDNS provider.*
-
-- [x] `DynuUpdater` implementing `DdnsUpdater`
-- [x] Calls Dynu HTTP API v2 directly (no ddclient)
-- [x] Credential loading from env / sops file
-- [x] Parses Dynu API response to confirm success
-- [x] Unit tests with mocked HTTP
-
----
-
-### Phase 7 — Fan-out & NotificationBus *(Completed)*
-*Multiple subscribers.*
-
-- [x] `IpMonitorService` iterating all configured `DdnsUpdater`s
-- [x] Collects per-subscriber results
-- [x] Applies partial-success rule (all-or-nothing `last_ip` advance)
-- [x] Integration test: 1 success + 1 failure → state unchanged
-
----
-
-### Phase 8 — NixOS Module Rewrite *(Completed)*
-*Replace dynu.nix.*
-
-- [x] New `ddns-monitor.nix` module (`nixos/module.nix`) with subscriber list options
-- [x] Rust binary as Nix derivation (`cargoLock`)
-- [x] Credential injection via `LoadCredential` + sops-nix
-- [x] Timer configuration (interval, boot delay)
-- [ ] Smoke test on homelab server
-
----
-
-### Phase 9 — Non-NixOS Support *(stretch)*
-*Make it usable on Debian/Arch/etc.*
-
-- [x] XDG config dir fallback (`~/.config/ddns-monitor/`)
-- [x] State dir fallback (`$XDG_STATE_HOME/ddns-monitor/` / `~/.local/state/ddns-monitor/` or `/var/lib/ddns-monitor/`)
-- [ ] `systemd.service` unit file (generic, for non-NixOS install)
-- [ ] Install instructions for manual systemd setup
-
----
-
-### Phase 10 — Additional Providers *(stretch)*
-
-- [x] `CloudflareUpdater`
-- [ ] `DuckDNSUpdater`
-- [ ] Provider auto-detection from config `provider =` field
-- [ ] Consider: compile-time feature flags per provider
-
----
-
-## What This Project Is NOT (in scope now)
-
-- No GUI or web API
-- No IPv6 (explicitly deferred)
-- No async networking (blocking reqwest is fine for a oneshot binary)
-- No hot config reloading
-- No concurrent provider queries
-- No database
-- No authentication layer on the binary itself
-
----
-
-## Definition of Done (Phase 6 complete = "v1 usable")
-
-- [x] Binary discovers WAN IP via rotating providers
-- [x] Persists state across executions
-- [x] Detects IP changes correctly
-- [x] Calls Dynu API directly (no ddclient dependency)
-- [x] Notifies all configured subscribers on change
-- [x] Leaves `last_ip` unchanged on any subscriber failure
-- [x] Core logic is fully covered by unit tests (no real HTTP / fs / network)
-- [x] NixOS module replaces `dynu.nix` and `monitor.py`
-- [ ] Tested live on homelab server
-
----
-
-## Open Questions
-
-1. **Partial success policy** — should `last_ip` advance per-subscriber (more complex, avoids
-   duplicate updates on retry) or stay all-or-nothing (simpler, may cause harmless re-updates)?
-   Current plan: all-or-nothing. Revisit after Phase 7.
-
-2. **Binary distribution** — Nix derivation is the primary path. Should a static musl build
-   also be published for non-NixOS users?
-
-3. **Credential model** — env var → file → error is the current plan. Should we also support
-   a `pass` / `age`-encrypted file directly?
+## Completed
+
+### `v0.2: Cloudflare MVP` (in progress — 1 issue left: [#4](https://github.com/kiskaadee/ddns-monitor/issues/4))
+- [x] **2026-12-26** — `CloudflareUpdater` (`zone`-only, minimal `PATCH {"content": ip}`), lazy `CredentialSource` (`Env` / `File` / direct-argv `Command`), `$XDG_STATE_HOME` / `~/.local/state/ddns-monitor/`, `--check`, exit `75` (`EX_TEMPFAIL`), and plain-`nixpkgs` builds (`364bfa5`, `cb81ff7`).
+- [x] **2026-12-26** — Baseline `cargo fmt`, GitHub Actions CI (`.github/workflows/ci.yml`), and tracked `.githooks/pre-commit` auto-wired via `flake.nix` (PR [#6](https://github.com/kiskaadee/ddns-monitor/pull/6), `db24e1c`).
+- [x] **2026-12-26** — Hardened `credentials_command` (`64 KiB + 1` cap, `mpsc::recv_timeout`, control-char rejection), unified config validation, Cloudflare API parsing (`result: null`, ASCII ID allowlist, non-ASCII token guard, non-transport `ureq` error mapping), and absolute `XDG_STATE_HOME` (PR [#7](https://github.com/kiskaadee/ddns-monitor/pull/7), `b4772e1`).
+- [x] **2026-12-26** — Fixed `nixos/module.nix` TOML `null`s, `${provider}-${domain}.secret` `LoadCredential` with collision/character `assertions`, `SuccessExitStatus = [ 75 ]`, `ProtectHome` docs, `nixos-module` `tomllib` flake check, and explicit `--check` output for `dynu` and `subscribers = []` (PR [#8](https://github.com/kiskaadee/ddns-monitor/pull/8), `ab6c112`).
+
+### `v0.1: Core Architecture & Dynu MVP`
+- [x] **2026-10-27** — Clean-architecture domain layer, TOML config, `IpMonitorService`, `HttpIpResolver`, atomic JSON state + JSONL history, `DynuUpdater`, CLI composition root, and `nixos/module.nix` (`9ece94c`–`28fac17`).
+- [x] **2026-10-29 to 2026-10-30** — `uv`/`pytest` live Class A contract test harness and verified specs for Dynu, DuckDNS, and No-IP (`fd1af2e`–`1126522`).
