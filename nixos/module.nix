@@ -12,6 +12,10 @@ let
       then "/run/credentials/ddns-monitor.service/${sub.domain}.secret"
       else null;
     credentials_env = sub.credentialsEnv;
+  } // lib.optionalAttrs (sub.zone != null) {
+    inherit (sub) zone;
+  } // lib.optionalAttrs (sub.credentialsCommand != null) {
+    credentials_command = sub.credentialsCommand;
   }) cfg.subscribers;
 
   # Build the declarative TOML configuration file
@@ -87,12 +91,18 @@ in
           provider = lib.mkOption {
             type = lib.types.str;
             default = "dynu";
-            description = "DDNS provider plugin name (e.g. 'dynu').";
+            description = "DDNS provider plugin name (e.g. 'dynu', 'cloudflare').";
           };
 
           domain = lib.mkOption {
             type = lib.types.str;
             description = "Domain name to update with the new WAN IP.";
+          };
+
+          zone = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Optional root DNS zone (e.g. 'example.com' for 'ssh.example.com').";
           };
 
           credentialsFile = lib.mkOption {
@@ -105,6 +115,12 @@ in
             type = lib.types.nullOr lib.types.str;
             default = null;
             description = "Environment variable name containing the credential.";
+          };
+
+          credentialsCommand = lib.mkOption {
+            type = lib.types.nullOr (lib.types.listOf lib.types.str);
+            default = null;
+            description = "Argv command (executed directly, no shell) whose stdout yields the credential.";
           };
         };
       });

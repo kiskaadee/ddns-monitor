@@ -20,6 +20,11 @@
         overlays = [ rust-overlay.overlays.default ];
       };
 
+      # Plain nixpkgs without rust-overlay for reproducible downstream builds
+      plainPkgs = import nixpkgs {
+        inherit system;
+      };
+
       # Pin to stable Rust. Edit the date to roll forward.
       # rustc, cargo, clippy, rustfmt, and rust-analyzer are all included.
       rustToolchain = pkgs.rust-bin.stable.latest.default.override {
@@ -86,7 +91,7 @@
       # ── Package ───────────────────────────────────────────────────────────────
       # Build the binary: nix build
       packages.${system} = rec {
-        ddns-monitor = pkgs.rustPlatform.buildRustPackage {
+        ddns-monitor = plainPkgs.rustPlatform.buildRustPackage {
           pname = "ddns-monitor";
           version = "0.1.0";
           src = ./.;
@@ -95,9 +100,7 @@
             lockFile = ./Cargo.lock;
           };
 
-          inherit nativeBuildInputs buildInputs;
-
-          meta = with pkgs.lib; {
+          meta = with plainPkgs.lib; {
             description = "Provider-agnostic DDNS monitor with plugin architecture";
             license = licenses.unlicense;
             maintainers = [ ];
@@ -117,14 +120,13 @@
       # Run with: nix flake check
       checks.${system} = {
         # cargo test inside a sandbox — proves tests pass without network/fs
-        cargo-test = pkgs.rustPlatform.buildRustPackage {
+        cargo-test = plainPkgs.rustPlatform.buildRustPackage {
           pname = "ddns-monitor-tests";
           version = "0.1.0";
           src = ./.;
           cargoLock = {
             lockFile = ./Cargo.lock;
           };
-          inherit nativeBuildInputs buildInputs;
           doCheck = true;
         };
       };

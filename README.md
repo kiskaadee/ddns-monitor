@@ -3,8 +3,8 @@
 A provider-agnostic Dynamic DNS monitor written in Rust.
 
 Monitors the machine's public WAN IPv4 address and, when a change is detected, notifies
-all configured DDNS provider subscribers. Designed to replace `ddclient` on NixOS homelabs
-and to work on any standard Linux system.
+all configured DDNS provider subscribers. Designed for NixOS workstations/homelabs
+and any standard Linux system.
 
 ---
 
@@ -19,66 +19,22 @@ changed and other providers could accept the update.
 - Separates **IP discovery** (round-robin across multiple checkers) from **DNS updating**
   (fan-out to multiple DDNS provider plugins).
 - Stores the last-known-good IP locally and skips updates when nothing has changed.
-- Notifies all configured subscribers on a detected change.
-- Runs as a systemd oneshot timer, consuming no resources between invocations.
+- Supports **Cloudflare** (native v4 `PATCH`, preserving per-record `proxied` and `ttl`) and **Dynu**.
+- Resolves credentials **lazily** only when an update or `--check` actually runs (`env`, `file`, or direct argv `command` — no shell).
+- Exits `75` (`EX_TEMPFAIL`) on transient/offline failures so systemd timers don't scream on brief outages.
+- Runs as a systemd oneshot timer or plain cron job, consuming no resources between invocations.
 
 ---
 
-## Status
+## Quick Start (Non-NixOS / Standard Linux)
 
-**Phases 0 through 8 Complete — v1 Ready.**
-Full Rust implementation with domain models, round-robin WAN IP discovery via `ureq` (rustls), atomic JSON state persistence, JSONL execution history, native Dynu API updater plugin, multi-subscriber fan-out, and declarative NixOS systemd module.
-
-See [`ROADMAP.md`](./ROADMAP.md) for details.
-
----
-
-## Quick Start (development)
-
-Prerequisites: Nix with flakes enabled. No system OpenSSL required — TLS is handled by bundled rustls.
+Build with Cargo (Rust 1.85+, edition 2024; no system OpenSSL required — TLS uses bundled `rustls`):
 
 ```bash
-# Enter the development shell (downloads pinned Rust toolchain)
-nix develop
-
-# Build
-cargo build
-
-# Run tests
-cargo nextest run
-
-# Live-reload on save
-cargo watch -x check
+cargo build --release
 ```
 
----
-
-## Architecture (target)
-
-```
-main.rs (composition root)
-└── IpMonitorService (orchestration)
-    ├── IpResolver      — discovers WAN IP via rotating external checkers
-    ├── StateRepository — persists last-known-good IP as JSON
-    ├── NotificationBus — fans out to all configured DDNS updaters
-    │   ├── DynuUpdater       (Phase 6)
-    │   └── «future plugins»
-    └── HistoryRepository — append-only JSONL audit log
-```
-
-The application service contains all decision logic. Infrastructure components (HTTP, fs,
-subprocess) are hidden behind traits and swappable in tests.
-
----
-
-## Configuration
-
-The binary reads from (in priority order):
-
-1. NixOS module options (declarative, build-time injection)
-2. `~/.config/ddns-monitor/config.toml` (runtime, for non-NixOS)
-
-Example:
+Create `~/.config/ddns-monitor/config.toml`:
 
 ```toml
 [ip_providers]
@@ -89,24 +45,87 @@ urls = [
 ]
 timeout_secs = 5
 
+# Cloudflare via lazy command execution (direct argv, no shell)
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+zone = "example.com"
+credentials_command = ["sops", "-d", "--extract", "[\"cloudflare\"][\"api_token\"]", "/path/to/secrets.yaml"]
+
+# Cloudflare apex record (zone defaults to domain) via environment variable
+[[subscribers]]
+provider = "cloudflare"
+domain = "example.com"
+credentials_env = "CF_API_TOKEN"
+
+# Dynu via secret file
 [[subscribers]]
 provider = "dynu"
-domain   = "example.dyndns.org"
-credentials_env = "DYNU_PASSWORD"
+domain = "home.dyndns.org"
+credentials_file = "/etc/ddns-monitor/dynu.secret"
 ```
 
-> **Never store plaintext credentials in `config.toml`.** Use env vars or sops-nix secrets.
+> **Never store plaintext credentials in `config.toml`.** Use `credentials_command`, `credentials_file`, or `credentials_env`.
+
+Verify credentials and DNS records without mutating anything:
+
+```bash
+./target/release/ddns-monitor --check --config ~/.config/ddns-monitor/config.toml
+```
+
+Run once (or schedule via cron / systemd timer):
+
+```cron
+*/30 * * * * /usr/local/bin/ddns-monitor --config ~/.config/ddns-monitor/config.toml
+```
+
+### Runtime Files & Exit Codes
+
+- **State & history precedence**: explicit `state_path`/`history_path` → `STATE_DIRECTORY` → `$XDG_STATE_HOME/ddns-monitor/` → `$HOME/.local/state/ddns-monitor/` → `/var/lib/ddns-monitor/`.
+- **Exit codes**:
+  - `0`: Updated, no change, or `--check` passed.
+  - `1`: Configuration, authentication, or update failure.
+  - `75` (`EX_TEMPFAIL`): All IP providers failed or `--check` hit transient network/5xx/429 errors.
+
+---
+
+## Development
+
+Prerequisites: Nix with flakes enabled (or a local Rust toolchain).
+
+```bash
+nix develop        # Enter dev shell (rust-overlay + nextest + audit)
+cargo test         # Run unit and mockito integration tests
+nix flake check    # Run sandboxed cargo test using plain nixpkgs rustPlatform
+nix build          # Build release binary
+```
+
+---
+
+## Architecture
+
+```text
+main.rs (composition root, CLI flags, --check, exit codes)
+└── IpMonitorService (orchestration)
+    ├── IpResolver        — discovers WAN IPv4 via rotating external checkers
+    ├── StateRepository   — persists last-known-good IP as atomic JSON
+    ├── DdnsUpdater[]     — fans out to all configured DDNS provider plugins
+    │   ├── CloudflareUpdater (v4 GET zone → GET A record → PATCH {"content": ip})
+    │   └── DynuUpdater       (Dynu NIC update API)
+    └── HistoryRepository — append-only JSONL audit log
+```
+
+All infrastructure dependencies (HTTP, filesystem, state, history) sit behind traits and are tested with mocks (`mockito`) and no real network access.
 
 ---
 
 ## NixOS
 
-The NixOS module (Phase 8) will:
+Import `nixosModules.default` and configure `services.ddns-monitor`:
 
-- Build the binary as a Nix derivation.
-- Expose `services.ddns-monitor.subscribers` as a list of option sets.
-- Inject credentials from `sops.secrets` via `LoadCredential`.
-- Run as a oneshot systemd timer (30-minute default, configurable).
+- Exposes `zone`, `credentialsFile`, `credentialsEnv`, and `credentialsCommand` on `services.ddns-monitor.subscribers`.
+- Uses `StateDirectory = "ddns-monitor"` and `LoadCredential` (when `credentialsFile` is set).
+- Runs as a oneshot systemd timer (`interval = "30min"`, `onBootSec = "5min"` defaults).
 
 ---
 
@@ -115,12 +134,7 @@ The NixOS module (Phase 8) will:
 1. `last_ip` = the IP from the last fully successful fan-out (all subscribers succeeded).
 2. Discovering an IP does **not** update `last_ip`.
 3. A partial or total update failure leaves `last_ip` unchanged.
-4. The monitor does not fire DDNS when the discovered IP matches `last_ip`.
-5. Provider rotation state may be persisted independently of IP changes.
-6. All infrastructure dependencies are injectable via traits (testable without network/fs).
-
----
-
-## License
-
-[Unlicense](./UNLICENSE) — public domain.
+4. No DDNS API calls run when the discovered IP matches `last_ip` (and credentials are resolved lazily, so `credentials_command` is skipped on unchanged IPs).
+5. Cloudflare `PATCH` sends only `{"content": "<ip>"}`, preserving `proxied` and `ttl`.
+6. Cloudflare lookup requires `result.len() == 1` for both zone and `A` record (never auto-creates or guesses).
+7. IPv4-only (`AAAA` / IPv6 records are untouched).
