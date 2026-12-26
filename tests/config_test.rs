@@ -374,6 +374,198 @@ credentials_command = []
 }
 
 #[test]
+fn test_validation_rejects_blank_provider() {
+    for provider in ["", "   "] {
+        let toml_data = format!(
+            r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "{provider}"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#
+        );
+
+        match AppConfig::from_toml(&toml_data) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("provider"),
+                    "expected 'provider' in error for {provider:?}, got: {msg}"
+                );
+            }
+            other => panic!("Expected Validation error for provider {provider:?}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_blank_credentials_env_without_shadowing() {
+    // Why: blank credentials_env is a misconfiguration and must fail loudly rather than
+    // silently falling through to or shadowing a fallback credential source.
+    let fallbacks = [
+        ("alone", ""),
+        ("with_file", r#"credentials_file = "/run/secrets/cf""#),
+        ("with_command", r#"credentials_command = ["echo", "tok"]"#),
+    ];
+
+    for env_val in ["", "   "] {
+        for (label, fallback_line) in fallbacks {
+            let toml_data = format!(
+                r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "{env_val}"
+{fallback_line}
+"#
+            );
+
+            match AppConfig::from_toml(&toml_data) {
+                Err(ConfigError::Validation(msg)) => {
+                    assert!(
+                        msg.contains("credentials_env"),
+                        "expected 'credentials_env' for {env_val:?}/{label}, got: {msg}"
+                    );
+                }
+                other => panic!(
+                    "Expected Validation error for credentials_env {env_val:?}/{label}, got: {other:?}"
+                ),
+            }
+        }
+
+        let sub = SubscriberConfig {
+            provider: "cloudflare".to_string(),
+            domain: "ssh.example.com".to_string(),
+            zone: None,
+            credentials_env: Some(env_val.to_string()),
+            credentials_file: Some(PathBuf::from("/run/secrets/cf")),
+            credentials_command: None,
+        };
+        match sub.credential_source() {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("credentials_env"),
+                    "expected 'credentials_env' from credential_source for {env_val:?}, got: {msg}"
+                );
+            }
+            other => panic!(
+                "Expected Validation error from credential_source for {env_val:?}, got: {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_blank_credentials_file_without_shadowing() {
+    // Why: blank credentials_file is a misconfiguration and must fail loudly rather than
+    // silently falling through to or shadowing credentials_command.
+    let fallbacks = [
+        ("alone", ""),
+        ("with_command", r#"credentials_command = ["echo", "tok"]"#),
+    ];
+
+    for file_val in ["", "   "] {
+        for (label, fallback_line) in fallbacks {
+            let toml_data = format!(
+                r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_file = "{file_val}"
+{fallback_line}
+"#
+            );
+
+            match AppConfig::from_toml(&toml_data) {
+                Err(ConfigError::Validation(msg)) => {
+                    assert!(
+                        msg.contains("credentials_file"),
+                        "expected 'credentials_file' for {file_val:?}/{label}, got: {msg}"
+                    );
+                }
+                other => panic!(
+                    "Expected Validation error for credentials_file {file_val:?}/{label}, got: {other:?}"
+                ),
+            }
+        }
+
+        let sub = SubscriberConfig {
+            provider: "cloudflare".to_string(),
+            domain: "ssh.example.com".to_string(),
+            zone: None,
+            credentials_env: None,
+            credentials_file: Some(PathBuf::from(file_val)),
+            credentials_command: Some(vec!["echo".to_string(), "tok".to_string()]),
+        };
+        match sub.credential_source() {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("credentials_file"),
+                    "expected 'credentials_file' from credential_source for {file_val:?}, got: {msg}"
+                );
+            }
+            other => panic!(
+                "Expected Validation error from credential_source for {file_val:?}, got: {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn test_resolve_data_file_ignores_relative_xdg_state_home() {
+    // Why: per the XDG Base Directory Specification, all paths set in environment
+    // variables like XDG_STATE_HOME must be absolute; relative paths must be ignored.
+    assert_eq!(
+        resolve_data_file(
+            None,
+            None,
+            Some("relative/state"),
+            Some("/home/u"),
+            "state.json"
+        ),
+        Path::new("/home/u/.local/state/ddns-monitor/state.json")
+    );
+    assert_eq!(
+        resolve_data_file(None, None, Some("./state"), None, "history.jsonl"),
+        Path::new("/var/lib/ddns-monitor/history.jsonl")
+    );
+}
+
+#[test]
+fn test_resolve_data_file_ignores_blank_explicit_path() {
+    // Why: an empty or whitespace-only explicit path override should fall through to
+    // the next configured runtime directory instead of producing a bogus path.
+    assert_eq!(
+        resolve_data_file(
+            Some(Path::new("")),
+            Some("/svc/state"),
+            Some("/xdg/state"),
+            Some("/home/u"),
+            "state.json"
+        ),
+        Path::new("/svc/state/state.json")
+    );
+    assert_eq!(
+        resolve_data_file(
+            Some(Path::new("   ")),
+            None,
+            Some("/xdg/state"),
+            Some("/home/u"),
+            "history.jsonl"
+        ),
+        Path::new("/xdg/state/ddns-monitor/history.jsonl")
+    );
+}
+
+#[test]
 fn test_resolve_data_file_precedence() {
     // 1. Explicit path wins
     assert_eq!(

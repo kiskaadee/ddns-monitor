@@ -227,9 +227,39 @@ pub struct SubscriberConfig {
 }
 
 impl SubscriberConfig {
-    /// Returns the configured credential source in priority order:
-    /// `credentials_env` -> `credentials_file` -> `credentials_command`.
+    /// Validates all configured credential fields and returns the active source in
+    /// priority order: `credentials_env` -> `credentials_file` -> `credentials_command`.
     pub fn credential_source(&self) -> Result<CredentialSource, ConfigError> {
+        // Why: validate every configured field up front so a blank entry cannot silently
+        // shadow or fall through to a lower-precedence source, and so AppConfig::validate()
+        // and credential_source() stay in lockstep.
+        if let Some(ref env_var) = self.credentials_env
+            && env_var.trim().is_empty()
+        {
+            return Err(ConfigError::Validation(format!(
+                "Subscriber for domain '{}' has empty credentials_env",
+                self.domain
+            )));
+        }
+
+        if let Some(ref file_path) = self.credentials_file
+            && file_path.to_string_lossy().trim().is_empty()
+        {
+            return Err(ConfigError::Validation(format!(
+                "Subscriber for domain '{}' has empty credentials_file",
+                self.domain
+            )));
+        }
+
+        if let Some(ref argv) = self.credentials_command
+            && (argv.is_empty() || argv[0].trim().is_empty())
+        {
+            return Err(ConfigError::Validation(format!(
+                "Subscriber for domain '{}' has empty credentials_command",
+                self.domain
+            )));
+        }
+
         if let Some(ref env_var) = self.credentials_env {
             return Ok(CredentialSource::Env(env_var.clone()));
         }
@@ -239,12 +269,6 @@ impl SubscriberConfig {
         }
 
         if let Some(ref argv) = self.credentials_command {
-            if argv.is_empty() || argv[0].trim().is_empty() {
-                return Err(ConfigError::Validation(format!(
-                    "Subscriber for domain '{}' has empty credentials_command",
-                    self.domain
-                )));
-            }
             return Ok(CredentialSource::Command(argv.clone()));
         }
 
@@ -279,7 +303,7 @@ pub struct AppConfig {
 }
 
 /// Resolves a runtime data file path using precedence:
-/// explicit override -> `STATE_DIRECTORY` -> `XDG_STATE_HOME` -> `$HOME/.local/state` -> `/var/lib/ddns-monitor`.
+/// explicit non-blank override -> `STATE_DIRECTORY` -> absolute `XDG_STATE_HOME` -> `$HOME/.local/state` -> `/var/lib/ddns-monitor`.
 pub fn resolve_data_file(
     explicit: Option<&Path>,
     state_dir: Option<&str>,
@@ -287,7 +311,9 @@ pub fn resolve_data_file(
     home: Option<&str>,
     filename: &str,
 ) -> PathBuf {
-    if let Some(path) = explicit {
+    // Why: ignore blank explicit overrides so empty/whitespace strings fall through
+    // to the next runtime directory instead of producing a bogus path.
+    if let Some(path) = explicit.filter(|p| !p.to_string_lossy().trim().is_empty()) {
         return path.to_path_buf();
     }
 
@@ -295,7 +321,9 @@ pub fn resolve_data_file(
         return PathBuf::from(dir).join(filename);
     }
 
-    if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty()) {
+    // Why: per the XDG Base Directory Specification, paths in XDG_STATE_HOME must
+    // be absolute; relative values must be ignored.
+    if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty() && Path::new(s).is_absolute()) {
         return PathBuf::from(xdg).join("ddns-monitor").join(filename);
     }
 
@@ -343,6 +371,12 @@ impl AppConfig {
         }
 
         for sub in &self.subscribers {
+            if sub.provider.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "Subscriber provider for domain '{}' cannot be empty",
+                    sub.domain
+                )));
+            }
             if sub.domain.trim().is_empty() {
                 return Err(ConfigError::Validation(
                     "Subscriber domain cannot be empty".to_string(),
@@ -356,23 +390,7 @@ impl AppConfig {
                     sub.domain
                 )));
             }
-            if let Some(ref argv) = sub.credentials_command
-                && (argv.is_empty() || argv[0].trim().is_empty())
-            {
-                return Err(ConfigError::Validation(format!(
-                    "Subscriber credentials_command for domain '{}' cannot be empty",
-                    sub.domain
-                )));
-            }
-            if sub.credentials_env.is_none()
-                && sub.credentials_file.is_none()
-                && sub.credentials_command.is_none()
-            {
-                return Err(ConfigError::Validation(format!(
-                    "Subscriber for domain '{}' must have credentials_env, credentials_file, or credentials_command",
-                    sub.domain
-                )));
-            }
+            sub.credential_source()?;
         }
 
         Ok(())
