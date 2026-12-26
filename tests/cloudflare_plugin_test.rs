@@ -449,11 +449,15 @@ fn test_cloudflare_zone_lookup_success_true_null_or_omitted_result_rejected() {
             server.url(),
             Duration::from_secs(2),
         );
-        let res = updater.check();
-        assert!(
-            matches!(res, Err(UpdateError::ProviderRejected { .. })),
-            "zone lookup {label} expected ProviderRejected, got: {res:?}"
-        );
+        match updater.check() {
+            Err(UpdateError::ProviderRejected { message, .. }) => {
+                assert!(
+                    message.contains("missing or null") && !message.contains("invalid JSON"),
+                    "zone lookup {label} expected missing/null result rejection, got: {message}"
+                );
+            }
+            other => panic!("zone lookup {label} expected ProviderRejected, got: {other:?}"),
+        }
         m_zone.assert();
     }
 }
@@ -493,11 +497,15 @@ fn test_cloudflare_record_lookup_success_true_null_or_omitted_result_rejected() 
             server.url(),
             Duration::from_secs(2),
         );
-        let res = updater.check();
-        assert!(
-            matches!(res, Err(UpdateError::ProviderRejected { .. })),
-            "record lookup {label} expected ProviderRejected, got: {res:?}"
-        );
+        match updater.check() {
+            Err(UpdateError::ProviderRejected { message, .. }) => {
+                assert!(
+                    message.contains("missing or null") && !message.contains("invalid JSON"),
+                    "record lookup {label} expected missing/null result rejection, got: {message}"
+                );
+            }
+            other => panic!("record lookup {label} expected ProviderRejected, got: {other:?}"),
+        }
         m_zone.assert();
         m_rec.assert();
     }
@@ -631,10 +639,11 @@ fn test_cloudflare_rejects_unsafe_record_ids_before_patch() {
 }
 
 #[test]
-fn test_cloudflare_invalid_auth_header_maps_http_error_to_configuration_error() {
-    // Why: a non-ASCII UTF-8 token passes credential control-char validation yet fails
-    // Authorization header validation in ureq (observed as ureq::Error::Protocol in ureq 3,
-    // not ureq::Error::Http), which must map to ConfigurationError without leaking the token.
+fn test_cloudflare_non_ascii_token_returns_configuration_error_without_leak() {
+    // Why: CloudflareUpdater::lookup() rejects non-ASCII tokens with ConfigurationError
+    // before calling ureq, preventing ureq 3's Error::Protocol("authorization header is
+    // not a string") from falling through to retryable NetworkError (exit 75), without
+    // leaking the token.
     let mut server = mockito::Server::new();
     let m_zones = server.mock("GET", "/zones").expect(0).create();
 
@@ -648,11 +657,11 @@ fn test_cloudflare_invalid_auth_header_maps_http_error_to_configuration_error() 
     match updater.check() {
         Err(UpdateError::ConfigurationError { details, .. }) => {
             assert!(
-                !details.contains("never-leak"),
-                "error leaked token contents: {details}"
+                details.contains("ASCII") && !details.contains("never-leak"),
+                "expected ASCII error without leaking token, got: {details}"
             );
         }
-        other => panic!("expected ConfigurationError for invalid auth header, got: {other:?}"),
+        other => panic!("expected ConfigurationError for non-ASCII token, got: {other:?}"),
     }
     m_zones.assert();
 }

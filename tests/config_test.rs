@@ -95,17 +95,40 @@ impl PidFileGuard {
 
 impl Drop for PidFileGuard {
     fn drop(&mut self) {
+        let mut tmp_path = self.path.as_os_str().to_owned();
+        tmp_path.push(".tmp");
         if let Ok(raw) = fs::read_to_string(&self.path) {
             let pid = raw.trim();
             if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
                 // Why: terminate any background grandchild still holding stdout open even on
-                // panic so tests do not leak orphaned sleep processes.
+                // panic so tests do not leak orphaned sleep processes; poll for exit instead
+                // of sleeping unconditionally, escalating to SIGKILL only if still alive.
                 let _ = std::process::Command::new("sh")
-                    .args(["-c", r#"kill "$1" 2>/dev/null || true"#, "sh", pid])
+                    .args(["-c", r#"kill -TERM "$1" 2>/dev/null || true"#, "sh", pid])
                     .status();
-                std::thread::sleep(Duration::from_millis(20));
+                let deadline = Instant::now() + Duration::from_millis(500);
+                let mut alive = true;
+                loop {
+                    let status = std::process::Command::new("sh")
+                        .args(["-c", r#"kill -0 "$1" 2>/dev/null"#, "sh", pid])
+                        .status();
+                    if !matches!(status, Ok(s) if s.success()) {
+                        alive = false;
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if alive {
+                    let _ = std::process::Command::new("sh")
+                        .args(["-c", r#"kill -KILL "$1" 2>/dev/null || true"#, "sh", pid])
+                        .status();
+                }
             }
         }
+        let _ = fs::remove_file(tmp_path);
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -341,10 +364,13 @@ fn test_resolve_credential_from_command_timeout_with_grandchild_holding_stdout()
     // holding fd 1 open, so a blocking `reader.join()` after `child.kill()` hangs for
     // the full 5s instead of returning promptly on timeout.
     let pid_guard = PidFileGuard::new("grandchild_timeout");
+    // Why: write the grandchild PID to a temp file and atomically rename into place so
+    // PidFileGuard::drop never observes a partially written PID.
     let src = CredentialSource::Command(vec![
         "sh".to_string(),
         "-c".to_string(),
-        r#"sleep 5 & echo $! > "$1"; sleep 5"#.to_string(),
+        r#"sleep 5 & pid=$!; printf "%s" "$pid" > "$1.tmp" && mv "$1.tmp" "$1"; sleep 5"#
+            .to_string(),
         "sh".to_string(),
         pid_guard.path().to_string_lossy().into_owned(),
     ]);
@@ -371,10 +397,13 @@ fn test_resolve_credential_from_command_normal_exit_with_grandchild_holding_stdo
     // open, a blocking `reader.join()` ignores the timeout and hangs until the grandchild
     // exits (5s here).
     let pid_guard = PidFileGuard::new("grandchild_normal_exit");
+    // Why: write the grandchild PID to a temp file and atomically rename into place so
+    // PidFileGuard::drop never observes a partially written PID.
     let src = CredentialSource::Command(vec![
         "sh".to_string(),
         "-c".to_string(),
-        r#"sleep 5 & echo $! > "$1"; printf 'partial'; exit 0"#.to_string(),
+        r#"sleep 5 & pid=$!; printf "%s" "$pid" > "$1.tmp" && mv "$1.tmp" "$1"; printf 'partial'; exit 0"#
+            .to_string(),
         "sh".to_string(),
         pid_guard.path().to_string_lossy().into_owned(),
     ]);
@@ -688,10 +717,10 @@ credentials_file = "{file_val}"
 }
 
 #[test]
-fn test_validation_rejects_blank_lower_precedence_credentials_and_whitespace_command() {
+fn test_validation_rejects_blank_credentials_file_with_valid_env() {
     // Why: every configured credential field must be validated even when a higher-precedence
-    // source is valid, and whitespace-only command argv[0] entries must be rejected in both
-    // AppConfig::from_toml and SubscriberConfig::credential_source().
+    // source (credentials_env) is valid, in both AppConfig::from_toml and
+    // SubscriberConfig::credential_source().
     for file_val in ["", "   "] {
         let toml_data = format!(
             r#"
@@ -737,7 +766,13 @@ credentials_file = "{file_val}"
             ),
         }
     }
+}
 
+#[test]
+fn test_validation_rejects_blank_or_whitespace_credentials_command() {
+    // Why: empty or whitespace-only command argv[0] entries must be rejected whether alone
+    // or paired with a higher-precedence credential source, in both AppConfig::from_toml
+    // and SubscriberConfig::credential_source().
     let blank_commands: &[(&str, &str, &[&str])] = &[
         ("empty_vec", "[]", &[]),
         ("empty_elem", r#"[""]"#, &[""]),
