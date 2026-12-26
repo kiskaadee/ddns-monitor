@@ -12,6 +12,7 @@ pub const DEFAULT_DYNU_ENDPOINT: &str = "https://api.dynu.com/nic/update";
 /// Communicates directly with the Dynu IP update protocol, eliminating
 /// the external `ddclient` daemon dependency.
 pub struct DynuUpdater {
+    name: String,
     domain: String,
     credential: String,
     endpoint: String,
@@ -34,6 +35,7 @@ impl DynuUpdater {
             .build();
         let agent = Agent::new_with_config(config);
         Self {
+            name: format!("dynu:{}", domain),
             domain: domain.to_string(),
             credential: credential.to_string(),
             endpoint: endpoint.into(),
@@ -43,8 +45,9 @@ impl DynuUpdater {
 }
 
 impl DdnsUpdater for DynuUpdater {
+    /// Returns the provider-prefixed subscriber identifier (e.g. `"dynu:example.com"`).
     fn name(&self) -> &str {
-        &self.domain
+        &self.name
     }
 
     fn update(&self, ip: Ipv4Addr) -> Result<(), UpdateError> {

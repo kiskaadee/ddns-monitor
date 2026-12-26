@@ -169,12 +169,23 @@ fn main() {
                     }
                 };
                 let zone = sub.zone.as_deref().unwrap_or(&sub.domain).trim();
-                updaters.push(Box::new(CloudflareUpdater::new(
-                    &sub.domain,
-                    zone,
-                    cred_source,
-                    timeout,
-                )));
+                // Why: DDNS_CLOUDFLARE_BASE_URL is an internal test seam so black-box
+                // CLI tests can target a local mock server without altering CLI flags
+                // or the config schema.
+                let cf_base_url = std::env::var("DDNS_CLOUDFLARE_BASE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty());
+                let updater = match cf_base_url {
+                    Some(url) => CloudflareUpdater::with_base_url(
+                        &sub.domain,
+                        zone,
+                        cred_source,
+                        url,
+                        timeout,
+                    ),
+                    None => CloudflareUpdater::new(&sub.domain, zone, cred_source, timeout),
+                };
+                updaters.push(Box::new(updater));
             }
             unknown => {
                 log::error!("Unsupported DDNS provider: '{}'", unknown);
