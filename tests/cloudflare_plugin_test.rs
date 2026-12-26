@@ -5,7 +5,7 @@ use ddns_monitor::domain::traits::{DdnsUpdater, HistoryRepository, IpResolver, S
 use ddns_monitor::plugins::cloudflare::CloudflareUpdater;
 use ddns_monitor::service::{IpMonitorService, RunOutcome};
 use std::fs;
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -578,17 +578,13 @@ fn test_cloudflare_zone_lookup_malformed_json_rejected_and_redacted() {
 #[test]
 fn test_cloudflare_transport_error_maps_to_network_error_and_redacts_token() {
     let token = "cf-transport-secret-never-print";
-    // Bind and immediately drop a loopback socket so connection attempts fail deterministically
-    // without touching external hosts.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let closed_addr = listener.local_addr().expect("read local addr");
-    drop(listener);
-
+    // Use the loopback discard port (9) so connection attempts fail deterministically
+    // without touching external hosts or racing ephemeral port reuse.
     let updater = CloudflareUpdater::with_base_url(
         "example.com",
         "example.com",
         cmd_token(token),
-        format!("http://{closed_addr}"),
+        "http://127.0.0.1:9",
         Duration::from_secs(2),
     );
     let err = updater.check().unwrap_err();
@@ -612,7 +608,11 @@ fn test_cloudflare_credential_resolution_failure_maps_to_configuration_error() {
     let updater = CloudflareUpdater::with_base_url(
         "example.com",
         "example.com",
-        CredentialSource::Command(vec!["sh".into(), "-c".into(), "exit 1".into()]),
+        CredentialSource::Command(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("printf '%s' '{token}'; exit 1"),
+        ]),
         server.url(),
         Duration::from_secs(2),
     );

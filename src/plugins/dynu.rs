@@ -67,7 +67,7 @@ impl DdnsUpdater for DynuUpdater {
             .call();
 
         let mut response = resp.map_err(|e| UpdateError::NetworkError {
-            provider: format!("dynu:{}", self.domain),
+            provider: self.name.clone(),
             details: e.to_string(),
         })?;
 
@@ -76,7 +76,7 @@ impl DdnsUpdater for DynuUpdater {
             .body_mut()
             .read_to_string()
             .map_err(|e| UpdateError::NetworkError {
-                provider: format!("dynu:{}", self.domain),
+                provider: self.name.clone(),
                 details: format!("Failed reading response: {}", e),
             })?;
 
@@ -85,7 +85,7 @@ impl DdnsUpdater for DynuUpdater {
 
         if !status_code.is_success() {
             return Err(UpdateError::NetworkError {
-                provider: format!("dynu:{}", self.domain),
+                provider: self.name.clone(),
                 details: format!("HTTP {} from Dynu: {}", status_code, trimmed),
             });
         }
@@ -95,12 +95,12 @@ impl DdnsUpdater for DynuUpdater {
             Ok(())
         } else if trimmed.starts_with("badauth") {
             Err(UpdateError::AuthError {
-                provider: format!("dynu:{}", self.domain),
+                provider: self.name.clone(),
                 details: "Invalid Dynu credentials or password".to_string(),
             })
         } else {
             Err(UpdateError::ProviderRejected {
-                provider: format!("dynu:{}", self.domain),
+                provider: self.name.clone(),
                 message: trimmed.to_string(),
             })
         }

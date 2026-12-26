@@ -51,7 +51,7 @@ flowchart TD
 | `src/infra/state_store.rs` | `JsonStateRepository`: atomic temp-file write + rename for `state.json`. |
 | `src/infra/history_store.rs` | `JsonlHistoryRepository`: append-only JSONL audit log (`history.jsonl`). |
 | `src/plugins/cloudflare.rs` | `CloudflareUpdater` (`name = "cloudflare:<domain>"`, `supports_check() == true`): lazy `CredentialSource` resolution, zone lookup by `zone` (defaulting to `domain`), `A` record lookup, conditional `PATCH {"content": "<ip>"}`. |
-| `src/plugins/dynu.rs` | `DynuUpdater` (`name = "<domain>"`, `supports_check() == false` default): eager credential resolution in `main.rs`, direct HTTP call to Dynu NIC update API (`good` / `nochg` / `badauth`). |
+| `src/plugins/dynu.rs` | `DynuUpdater` (`name = "dynu:<domain>"`, `supports_check() == false` default): eager credential resolution in `main.rs`, direct HTTP call to Dynu NIC update API (`good` / `nochg` / `badauth`). |
 | `nixos/module.nix` | Declarative NixOS module (`services.ddns-monitor`): generates TOML via `pkgs.formats.toml` using `lib.optionalAttrs`, scopes `LoadCredential` as `${provider}-${domain}.secret` with uniqueness and character `assertions`, enables `StateDirectory = "ddns-monitor"`, `SuccessExitStatus = [ 75 ]`, and hardened defaults (`ProtectHome = true`, `ProtectSystem = "strict"`, `PrivateTmp = true`, `NoNewPrivileges = true`). |
 | `flake.nix` | Exports `packages.default` / `packages.ddns-monitor` (plain `nixpkgs` `rustPlatform.buildRustPackage`), `nixosModules.{default, ddns-monitor}`, `devShells.default` (`rust-overlay`, `cargo-nextest`, `cargo-audit`, `uv`, `pytest`, `dnspython`), and `checks.x86_64-linux.{cargo-test, nixos-module}`. |
 
@@ -82,7 +82,7 @@ flowchart TD
 | Provider | Credential Resolution | `--check` Behavior | Updater `name()` |
 | :--- | :--- | :--- | :--- |
 | `cloudflare` | Lazy (inside `check()` / `update()`) | Remote `GET /zones` + `GET A record` (no `PATCH`) | `cloudflare:<domain>` |
-| `dynu` | Eager (at startup in `src/main.rs`) | Skipped (`supports_check() == false`) | `<domain>` |
+| `dynu` | Eager (at startup in `src/main.rs`) | Skipped (`supports_check() == false`) | `dynu:<domain>` |
 
 ---
 

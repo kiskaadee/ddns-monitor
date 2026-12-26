@@ -653,7 +653,7 @@ credentials_command = []
 }
 
 #[test]
-fn test_timeout_secs_boundaries_and_default() {
+fn test_timeout_secs_rejects_zero() {
     let zero_toml = r#"
 [ip_providers]
 urls = ["https://api.ipify.org"]
@@ -671,7 +671,10 @@ credentials_env = "CF_API_TOKEN"
         ),
         other => panic!("Expected Validation error for timeout_secs = 0, got: {other:?}"),
     }
+}
 
+#[test]
+fn test_timeout_secs_accepts_one() {
     let one_toml = r#"
 [ip_providers]
 urls = ["https://api.ipify.org"]
@@ -684,7 +687,10 @@ credentials_env = "CF_API_TOKEN"
 "#;
     let one_cfg = AppConfig::from_toml(one_toml).expect("timeout_secs = 1 should be accepted");
     assert_eq!(one_cfg.ip_providers.timeout_secs, 1);
+}
 
+#[test]
+fn test_timeout_secs_defaults_to_five() {
     let omitted_toml = r#"
 [ip_providers]
 urls = ["https://api.ipify.org"]

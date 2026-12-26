@@ -196,7 +196,11 @@ fn test_cli_exits_75_when_all_ip_providers_fail() {
     // Why: use a local mock returning HTTP 500 instead of binding/dropping an ephemeral port
     // so failure is 100% deterministic with no TOCTOU port-reuse race.
     let mut ip_server = mockito::Server::new();
-    let _m_ip = ip_server.mock("GET", "/ip").with_status(500).create();
+    let m_ip = ip_server
+        .mock("GET", "/ip")
+        .with_status(500)
+        .expect(1)
+        .create();
 
     let cfg_path = write_config(
         temp_dir.path(),
@@ -231,6 +235,7 @@ credentials_env = "UNUSED_CF_TOKEN"
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    m_ip.assert();
 }
 
 #[test]
