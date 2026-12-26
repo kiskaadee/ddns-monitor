@@ -3,12 +3,13 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::domain::errors::ConfigError;
 
-/// Default timeout for credential resolution commands when called standalone.
+/// Default timeout for credential resolution commands across all DDNS providers.
 pub const DEFAULT_CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum stdout size accepted from `credentials_command` (64 KiB).
@@ -97,12 +98,14 @@ impl CredentialSource {
                     ))
                 })?;
 
-                let reader = thread::spawn(move || {
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || {
                     let mut buf = Vec::new();
                     let res = stdout_pipe
                         .take((MAX_CREDENTIAL_STDOUT_BYTES + 1) as u64)
                         .read_to_end(&mut buf);
-                    (buf, res)
+                    // Why: ignore send errors when the parent already timed out and dropped rx.
+                    let _ = tx.send((buf, res));
                 });
 
                 let start = Instant::now();
@@ -115,9 +118,9 @@ impl CredentialSource {
                                 let _ = child.kill();
                                 let _ = child.wait();
                                 // Why: a grandchild process may still inherit fd 1 after the
-                                // parent is killed, so joining the reader thread would block
+                                // parent is killed, so waiting on the reader thread would block
                                 // indefinitely past the timeout.
-                                drop(reader);
+                                drop(rx);
                                 return Err(ConfigError::Validation(format!(
                                     "Credential command '{}' timed out after {:?}",
                                     program, timeout
@@ -129,9 +132,9 @@ impl CredentialSource {
                             let _ = child.kill();
                             let _ = child.wait();
                             // Why: a grandchild process may still inherit fd 1 after the
-                            // parent is killed, so joining the reader thread would block
+                            // parent is killed, so waiting on the reader thread would block
                             // indefinitely during error cleanup.
-                            drop(reader);
+                            drop(rx);
                             return Err(ConfigError::Io {
                                 path: program.clone(),
                                 source,
@@ -140,12 +143,25 @@ impl CredentialSource {
                     }
                 };
 
-                let (raw_bytes, read_res) = reader.join().map_err(|_| {
-                    ConfigError::Validation(format!(
-                        "Failed reading stdout from credential command '{}'",
-                        program
-                    ))
-                })?;
+                // Why: a direct child can exit cleanly before a grandchild closes inherited
+                // fd 1, so waiting on stdout EOF must also respect the deadline.
+                let (raw_bytes, read_res) =
+                    match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+                        Ok(pair) => pair,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            drop(rx);
+                            return Err(ConfigError::Validation(format!(
+                                "Credential command '{}' timed out after {:?}",
+                                program, timeout
+                            )));
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(ConfigError::Validation(format!(
+                                "Failed reading stdout from credential command '{}'",
+                                program
+                            )));
+                        }
+                    };
 
                 if let Err(source) = read_res {
                     return Err(ConfigError::Io {

@@ -3,27 +3,44 @@ use ddns_monitor::domain::errors::ConfigError;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 static TEMP_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct EnvVarGuard {
     name: String,
+    previous: Option<std::ffi::OsString>,
+    // Why: keep the process-wide lock held until Drop completes so the prior env
+    // var value is restored/removed before another test can observe or mutate it.
+    _lock: MutexGuard<'static, ()>,
 }
 
 impl EnvVarGuard {
     fn set(name: String, value: &str) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os(&name);
         unsafe {
             std::env::set_var(&name, value);
         }
-        Self { name }
+        Self {
+            name,
+            previous,
+            _lock: lock,
+        }
     }
 }
 
 impl Drop for EnvVarGuard {
     fn drop(&mut self) {
-        unsafe {
-            std::env::remove_var(&self.name);
+        match &self.previous {
+            Some(val) => unsafe {
+                std::env::set_var(&self.name, val);
+            },
+            None => unsafe {
+                std::env::remove_var(&self.name);
+            },
         }
     }
 }
@@ -39,8 +56,11 @@ impl TempFileGuard {
             "ddns_monitor_test_{label}_{}_{id}.txt",
             std::process::id()
         ));
-        fs::write(&path, contents).expect("write temp credential file");
-        Self { path }
+        // Why: construct the guard before writing so a write error/panic still cleans up
+        // any partially created file.
+        let guard = Self { path };
+        fs::write(&guard.path, contents).expect("write temp credential file");
+        guard
     }
 
     fn path(&self) -> &Path {
@@ -50,6 +70,42 @@ impl TempFileGuard {
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct PidFileGuard {
+    path: PathBuf,
+}
+
+impl PidFileGuard {
+    fn new(label: &str) -> Self {
+        let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ddns_monitor_test_{label}_{}_{id}.pid",
+            std::process::id()
+        ));
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        if let Ok(raw) = fs::read_to_string(&self.path) {
+            let pid = raw.trim();
+            if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
+                // Why: terminate any background grandchild still holding stdout open even on
+                // panic so tests do not leak orphaned sleep processes.
+                let _ = std::process::Command::new("sh")
+                    .args(["-c", r#"kill "$1" 2>/dev/null || true"#, "sh", pid])
+                    .status();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -178,17 +234,42 @@ fn test_resolve_credential_from_command_nonzero_and_timeout() {
 }
 
 #[test]
-fn test_resolve_credential_from_command_rejects_oversized_stdout() {
-    // Why: stdout exceeding 64 KiB must be rejected without echoing any part of the
-    // secret payload or buffering unbounded output in memory.
-    let chunk = "A".repeat(1000);
+fn test_resolve_credential_from_command_allows_exact_64kib_stdout() {
+    // Why: stdout at the exact 64 KiB boundary (65_536 bytes) must succeed without
+    // triggering the oversized-output limit.
+    let chunk = "A".repeat(1024);
+    assert_eq!(chunk.len() * 64, 65_536);
     let src = CredentialSource::Command(vec![
         "sh".to_string(),
         "-c".to_string(),
-        "printf 'secret-canary-'; i=0; while [ \"$i\" -lt 70 ]; do printf '%s' \"$1\"; i=$((i + 1)); done"
-            .to_string(),
+        r#"i=0; while [ "$i" -lt 64 ]; do printf '%s' "$1"; i=$((i + 1)); done"#.to_string(),
         "sh".to_string(),
         chunk,
+    ]);
+
+    let val = src
+        .resolve(Duration::from_secs(2))
+        .expect("exact 65_536 byte stdout should succeed");
+    assert_eq!(val.len(), 65_536);
+}
+
+#[test]
+fn test_resolve_credential_from_command_rejects_oversized_stdout() {
+    // Why: stdout at 64 KiB + 1 (65_537 bytes) must be rejected without echoing any part
+    // of the secret payload or buffering unbounded output in memory.
+    let prefix = "secret-canary-";
+    let chunk = "A".repeat(1024);
+    let tail = "A".repeat(65_537 - prefix.len() - 63 * chunk.len());
+    assert_eq!(prefix.len() + 63 * chunk.len() + tail.len(), 65_537);
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"printf '%s' "$1"; i=0; while [ "$i" -lt 63 ]; do printf '%s' "$2"; i=$((i + 1)); done; printf '%s' "$3""#
+            .to_string(),
+        "sh".to_string(),
+        prefix.to_string(),
+        chunk,
+        tail,
     ]);
 
     match src.resolve(Duration::from_secs(2)) {
@@ -213,14 +294,59 @@ fn test_resolve_credential_from_command_rejects_oversized_stdout() {
 }
 
 #[test]
+fn test_resolve_credential_from_command_oversized_stdout_precedes_nonzero_exit() {
+    // Why: once stdout exceeds 64 KiB, the size-limit error must take precedence over a
+    // non-zero exit status (e.g. SIGPIPE or exit 1).
+    let prefix = "secret-canary-";
+    let chunk = "A".repeat(1024);
+    let tail = "A".repeat(65_537 - prefix.len() - 63 * chunk.len());
+    assert_eq!(prefix.len() + 63 * chunk.len() + tail.len(), 65_537);
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"printf '%s' "$1"; i=0; while [ "$i" -lt 63 ]; do printf '%s' "$2"; i=$((i + 1)); done; printf '%s' "$3"; exit 1"#
+            .to_string(),
+        "sh".to_string(),
+        prefix.to_string(),
+        chunk,
+        tail,
+    ]);
+
+    match src.resolve(Duration::from_secs(2)) {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(
+                !msg.contains("secret-canary-"),
+                "error leaked canary: {msg}"
+            );
+            assert!(!msg.contains("AAAA"), "error leaked stdout payload: {msg}");
+            let lower = msg.to_lowercase();
+            assert!(
+                lower.contains("limit") || lower.contains("exceed") || lower.contains("too large"),
+                "expected size-limit message, got: {msg}"
+            );
+        }
+        Ok(val) => panic!(
+            "Expected Validation error for oversized stdout with exit 1, got Ok (len={})",
+            val.len()
+        ),
+        other => {
+            panic!("Expected Validation error for oversized stdout with exit 1, got: {other:?}")
+        }
+    }
+}
+
+#[test]
 fn test_resolve_credential_from_command_timeout_with_grandchild_holding_stdout() {
     // Why: killing only the direct child leaves the background `sleep 5` grandchild
     // holding fd 1 open, so a blocking `reader.join()` after `child.kill()` hangs for
     // the full 5s instead of returning promptly on timeout.
+    let pid_guard = PidFileGuard::new("grandchild_timeout");
     let src = CredentialSource::Command(vec![
         "sh".to_string(),
         "-c".to_string(),
-        "sleep 5 & sleep 5".to_string(),
+        r#"sleep 5 & echo $! > "$1"; sleep 5"#.to_string(),
+        "sh".to_string(),
+        pid_guard.path().to_string_lossy().into_owned(),
     ]);
 
     let start = Instant::now();
@@ -236,6 +362,36 @@ fn test_resolve_credential_from_command_timeout_with_grandchild_holding_stdout()
     assert!(
         elapsed < Duration::from_secs(2),
         "timeout waited {elapsed:?} for grandchild holding stdout"
+    );
+}
+
+#[test]
+fn test_resolve_credential_from_command_normal_exit_with_grandchild_holding_stdout_times_out() {
+    // Why: if the direct child exits 0 while a background grandchild still holds fd 1
+    // open, a blocking `reader.join()` ignores the timeout and hangs until the grandchild
+    // exits (5s here).
+    let pid_guard = PidFileGuard::new("grandchild_normal_exit");
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r#"sleep 5 & echo $! > "$1"; printf 'partial'; exit 0"#.to_string(),
+        "sh".to_string(),
+        pid_guard.path().to_string_lossy().into_owned(),
+    ]);
+
+    let start = Instant::now();
+    let res = src.resolve(Duration::from_millis(150));
+    let elapsed = start.elapsed();
+
+    match res {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(msg.contains("timed out"), "unexpected error message: {msg}");
+        }
+        other => panic!("Expected timeout Validation error, got: {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "timeout waited {elapsed:?} for grandchild holding stdout after exit 0"
     );
 }
 
@@ -264,6 +420,10 @@ fn test_resolve_credential_from_env_rejects_control_chars_without_leak() {
                 assert!(
                     !msg.contains("secret-canary"),
                     "env {label} error leaked secret: {msg}"
+                );
+                assert!(
+                    msg.to_lowercase().contains("control"),
+                    "expected control-char rejection reason for env {label}, got: {msg}"
                 );
             }
             Ok(val) => panic!(
@@ -301,6 +461,10 @@ fn test_resolve_credential_from_file_rejects_control_chars_without_leak() {
                     !msg.contains("secret-canary"),
                     "file {label} error leaked secret: {msg}"
                 );
+                assert!(
+                    msg.to_lowercase().contains("control"),
+                    "expected control-char rejection reason for file {label}, got: {msg}"
+                );
             }
             Ok(val) => panic!(
                 "Expected Validation error for file {label}, got Ok (len={})",
@@ -330,6 +494,10 @@ fn test_resolve_credential_from_command_rejects_control_chars_without_leak() {
                 assert!(
                     !msg.contains("secret-canary"),
                     "command {label} error leaked secret: {msg}"
+                );
+                assert!(
+                    msg.to_lowercase().contains("control"),
+                    "expected control-char rejection reason for command {label}, got: {msg}"
                 );
             }
             Ok(val) => panic!(
@@ -515,6 +683,127 @@ credentials_file = "{file_val}"
             other => panic!(
                 "Expected Validation error from credential_source for {file_val:?}, got: {other:?}"
             ),
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_blank_lower_precedence_credentials_and_whitespace_command() {
+    // Why: every configured credential field must be validated even when a higher-precedence
+    // source is valid, and whitespace-only command argv[0] entries must be rejected in both
+    // AppConfig::from_toml and SubscriberConfig::credential_source().
+    for file_val in ["", "   "] {
+        let toml_data = format!(
+            r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+credentials_file = "{file_val}"
+"#
+        );
+        match AppConfig::from_toml(&toml_data) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("credentials_file"),
+                    "expected 'credentials_file' for valid env + blank file {file_val:?}, got: {msg}"
+                );
+            }
+            other => panic!(
+                "Expected Validation error for valid env + blank file {file_val:?}, got: {other:?}"
+            ),
+        }
+
+        let sub = SubscriberConfig {
+            provider: "cloudflare".to_string(),
+            domain: "ssh.example.com".to_string(),
+            zone: None,
+            credentials_env: Some("CF_API_TOKEN".to_string()),
+            credentials_file: Some(PathBuf::from(file_val)),
+            credentials_command: None,
+        };
+        match sub.credential_source() {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("credentials_file"),
+                    "expected 'credentials_file' from credential_source for valid env + blank file {file_val:?}, got: {msg}"
+                );
+            }
+            other => panic!(
+                "Expected Validation error from credential_source for valid env + blank file {file_val:?}, got: {other:?}"
+            ),
+        }
+    }
+
+    let blank_commands: &[(&str, &str, &[&str])] = &[
+        ("empty_vec", "[]", &[]),
+        ("empty_elem", r#"[""]"#, &[""]),
+        ("whitespace_elem", r#"["   "]"#, &["   "]),
+    ];
+    let higher_precedence = [
+        (
+            "with_env",
+            r#"credentials_env = "CF_API_TOKEN""#,
+            Some("CF_API_TOKEN"),
+            None,
+        ),
+        (
+            "with_file",
+            r#"credentials_file = "/run/secrets/cf""#,
+            None,
+            Some("/run/secrets/cf"),
+        ),
+        ("alone", "", None, None),
+    ];
+
+    for (cmd_label, cmd_toml, cmd_argv) in blank_commands {
+        for (hp_label, hp_toml, env_opt, file_opt) in higher_precedence {
+            let toml_data = format!(
+                r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+{hp_toml}
+credentials_command = {cmd_toml}
+"#
+            );
+            match AppConfig::from_toml(&toml_data) {
+                Err(ConfigError::Validation(msg)) => {
+                    assert!(
+                        msg.contains("credentials_command"),
+                        "expected 'credentials_command' for {hp_label}/{cmd_label}, got: {msg}"
+                    );
+                }
+                other => {
+                    panic!("Expected Validation error for {hp_label}/{cmd_label}, got: {other:?}")
+                }
+            }
+
+            let sub = SubscriberConfig {
+                provider: "cloudflare".to_string(),
+                domain: "ssh.example.com".to_string(),
+                zone: None,
+                credentials_env: env_opt.map(str::to_string),
+                credentials_file: file_opt.map(PathBuf::from),
+                credentials_command: Some(cmd_argv.iter().map(|s| (*s).to_string()).collect()),
+            };
+            match sub.credential_source() {
+                Err(ConfigError::Validation(msg)) => {
+                    assert!(
+                        msg.contains("credentials_command"),
+                        "expected 'credentials_command' from credential_source for {hp_label}/{cmd_label}, got: {msg}"
+                    );
+                }
+                other => panic!(
+                    "Expected Validation error from credential_source for {hp_label}/{cmd_label}, got: {other:?}"
+                ),
+            }
         }
     }
 }
