@@ -30,6 +30,26 @@ impl EnvVarGuard {
             _lock: lock,
         }
     }
+
+    fn remove(name: String) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os(&name);
+        unsafe {
+            std::env::remove_var(&name);
+        }
+        Self {
+            name,
+            previous,
+            _lock: lock,
+        }
+    }
+
+    fn set_value(&self, value: &str) {
+        // Why: caller already owns `self._lock` for the lifetime of the guard.
+        unsafe {
+            std::env::set_var(&self.name, value);
+        }
+    }
 }
 
 impl Drop for EnvVarGuard {
@@ -182,49 +202,44 @@ credentials_command = ["echo", "tok"]
 
 #[test]
 fn test_resolve_credential_from_env() {
+    let var_name = "DDNS_TEST_ENV_VAR_123".to_string();
     let sub = SubscriberConfig {
         provider: "dynu".to_string(),
         domain: "test.org".to_string(),
         zone: None,
-        credentials_env: Some("DDNS_TEST_ENV_VAR_123".to_string()),
+        credentials_env: Some(var_name.clone()),
         credentials_file: None,
         credentials_command: None,
     };
 
     // Before setting env var
-    unsafe {
-        std::env::remove_var("DDNS_TEST_ENV_VAR_123");
-    }
-    assert!(sub.resolve_credential().is_err());
+    let guard = EnvVarGuard::remove(var_name);
+    assert!(matches!(
+        sub.resolve_credential(),
+        Err(ConfigError::MissingEnvVar { .. })
+    ));
 
     // After setting env var
-    unsafe {
-        std::env::set_var("DDNS_TEST_ENV_VAR_123", "secret123");
-    }
+    guard.set_value("secret123");
     let secret = sub.resolve_credential().expect("resolved from env");
     assert_eq!(secret, "secret123");
-    unsafe {
-        std::env::remove_var("DDNS_TEST_ENV_VAR_123");
-    }
 }
 
 #[test]
 fn test_resolve_credential_from_file() {
-    let temp_path = std::env::temp_dir().join("ddns_monitor_test_secret.txt");
-    fs::write(&temp_path, "  my-file-secret \n").unwrap();
+    let guard = TempFileGuard::write("secret", "  my-file-secret \n");
 
     let sub = SubscriberConfig {
         provider: "dynu".to_string(),
         domain: "test.org".to_string(),
         zone: None,
         credentials_env: None,
-        credentials_file: Some(temp_path.clone()),
+        credentials_file: Some(guard.path().to_path_buf()),
         credentials_command: None,
     };
 
     let secret = sub.resolve_credential().expect("resolved from file");
     assert_eq!(secret, "my-file-secret");
-    let _ = fs::remove_file(temp_path);
 }
 
 #[test]
@@ -247,13 +262,77 @@ fn test_resolve_credential_from_command_rejects_empty_and_null() {
 }
 
 #[test]
-fn test_resolve_credential_from_command_nonzero_and_timeout() {
-    let fail_src = CredentialSource::Command(vec!["false".to_string()]);
-    assert!(fail_src.resolve(Duration::from_secs(2)).is_err());
+fn test_resolve_credential_from_command_nonzero_exit_redacts_stdout() {
+    // Why: a failing credential command may have already printed partial secret bytes
+    // before exiting non-zero; the error must report failure without leaking stdout.
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "printf 'secret-exit-canary'; exit 1".to_string(),
+    ]);
+    match src.resolve(Duration::from_secs(2)) {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(
+                !msg.contains("secret-exit-canary"),
+                "error leaked command stdout: {msg}"
+            );
+            assert!(
+                msg.contains("exited with status"),
+                "expected exit-status message, got: {msg}"
+            );
+        }
+        other => panic!("Expected Validation error for non-zero exit, got: {other:?}"),
+    }
+}
 
+#[test]
+fn test_resolve_credential_from_command_timeout_returns_promptly() {
     let slow_src = CredentialSource::Command(vec!["sleep".to_string(), "5".to_string()]);
-    let err = slow_src.resolve(Duration::from_millis(100)).unwrap_err();
-    assert!(err.to_string().contains("timed out"));
+    let start = Instant::now();
+    let res = slow_src.resolve(Duration::from_millis(100));
+    let elapsed = start.elapsed();
+
+    match res {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(msg.contains("timed out"), "unexpected error message: {msg}");
+        }
+        other => panic!("Expected timeout Validation error, got: {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "timeout waited {elapsed:?} for slow command"
+    );
+}
+
+#[test]
+fn test_resolve_credential_from_command_rejects_non_utf8_stdout() {
+    // Why: invalid UTF-8 bytes from a credential helper must fail validation explicitly
+    // rather than silently lossy-decoding into a corrupted secret.
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        r"printf '\377\376'".to_string(),
+    ]);
+    match src.resolve(Duration::from_secs(2)) {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(
+                msg.contains("UTF-8"),
+                "expected UTF-8 rejection message, got: {msg}"
+            );
+        }
+        other => panic!("Expected Validation error for non-UTF-8 stdout, got: {other:?}"),
+    }
+}
+
+#[test]
+fn test_resolve_credential_from_command_missing_binary_returns_io_error() {
+    let src = CredentialSource::Command(vec!["/nonexistent/ddns-test-binary-xyz".to_string()]);
+    match src.resolve(Duration::from_secs(2)) {
+        Err(ConfigError::Io { path, .. }) => {
+            assert_eq!(path, "/nonexistent/ddns-test-binary-xyz");
+        }
+        other => panic!("Expected Io error for missing binary, got: {other:?}"),
+    }
 }
 
 #[test]
@@ -539,7 +618,7 @@ fn test_resolve_credential_from_command_rejects_control_chars_without_leak() {
 }
 
 #[test]
-fn test_validation_rejects_empty_zone_and_empty_command() {
+fn test_validation_rejects_empty_zone() {
     let bad_zone = r#"
 [ip_providers]
 urls = ["https://api.ipify.org"]
@@ -550,11 +629,14 @@ domain = "ssh.example.com"
 zone = "   "
 credentials_env = "CF_API_TOKEN"
 "#;
-    match AppConfig::from_toml(bad_zone).unwrap_err() {
-        ConfigError::Validation(msg) => assert!(msg.contains("zone")),
-        other => panic!("Unexpected error: {:?}", other),
+    match AppConfig::from_toml(bad_zone) {
+        Err(ConfigError::Validation(msg)) => assert!(msg.contains("zone")),
+        other => panic!("Expected Validation error for empty zone, got: {other:?}"),
     }
+}
 
+#[test]
+fn test_validation_rejects_empty_command() {
     let bad_cmd = r#"
 [ip_providers]
 urls = ["https://api.ipify.org"]
@@ -564,10 +646,135 @@ provider = "cloudflare"
 domain = "ssh.example.com"
 credentials_command = []
 "#;
-    match AppConfig::from_toml(bad_cmd).unwrap_err() {
-        ConfigError::Validation(msg) => assert!(msg.contains("credentials_command")),
-        other => panic!("Unexpected error: {:?}", other),
+    match AppConfig::from_toml(bad_cmd) {
+        Err(ConfigError::Validation(msg)) => assert!(msg.contains("credentials_command")),
+        other => panic!("Expected Validation error for empty command, got: {other:?}"),
     }
+}
+
+#[test]
+fn test_timeout_secs_boundaries_and_default() {
+    let zero_toml = r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+timeout_secs = 0
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#;
+    match AppConfig::from_toml(zero_toml) {
+        Err(ConfigError::Validation(msg)) => assert!(
+            msg.to_lowercase().contains("timeout"),
+            "expected timeout message, got: {msg}"
+        ),
+        other => panic!("Expected Validation error for timeout_secs = 0, got: {other:?}"),
+    }
+
+    let one_toml = r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+timeout_secs = 1
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#;
+    let one_cfg = AppConfig::from_toml(one_toml).expect("timeout_secs = 1 should be accepted");
+    assert_eq!(one_cfg.ip_providers.timeout_secs, 1);
+
+    let omitted_toml = r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#;
+    let default_cfg = AppConfig::from_toml(omitted_toml).expect("omitted timeout_secs should work");
+    assert_eq!(default_cfg.ip_providers.timeout_secs, 5);
+}
+
+#[test]
+fn test_validation_rejects_blank_domain() {
+    for domain in ["", "   "] {
+        let toml_data = format!(
+            r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "{domain}"
+credentials_env = "CF_API_TOKEN"
+"#
+        );
+
+        match AppConfig::from_toml(&toml_data) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("domain"),
+                    "expected 'domain' in error for {domain:?}, got: {msg}"
+                );
+            }
+            other => panic!("Expected Validation error for domain {domain:?}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_missing_all_credentials() {
+    let toml_data = r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+"#;
+    match AppConfig::from_toml(toml_data) {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(
+                msg.contains("credentials_env")
+                    && msg.contains("credentials_file")
+                    && msg.contains("credentials_command"),
+                "expected missing-credentials message, got: {msg}"
+            );
+        }
+        other => panic!("Expected Validation error for missing credentials, got: {other:?}"),
+    }
+}
+
+#[test]
+fn test_credential_source_precedence() {
+    let env_wins = SubscriberConfig {
+        provider: "cloudflare".to_string(),
+        domain: "ssh.example.com".to_string(),
+        zone: None,
+        credentials_env: Some("CF_API_TOKEN".to_string()),
+        credentials_file: Some(PathBuf::from("/run/secrets/cf")),
+        credentials_command: Some(vec!["echo".to_string(), "tok".to_string()]),
+    };
+    assert_eq!(
+        env_wins.credential_source().expect("env should win"),
+        CredentialSource::Env("CF_API_TOKEN".to_string())
+    );
+
+    let file_wins = SubscriberConfig {
+        provider: "cloudflare".to_string(),
+        domain: "ssh.example.com".to_string(),
+        zone: None,
+        credentials_env: None,
+        credentials_file: Some(PathBuf::from("/run/secrets/cf")),
+        credentials_command: Some(vec!["echo".to_string(), "tok".to_string()]),
+    };
+    assert_eq!(
+        file_wins.credential_source().expect("file should win"),
+        CredentialSource::File(PathBuf::from("/run/secrets/cf"))
+    );
 }
 
 #[test]
