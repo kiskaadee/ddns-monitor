@@ -99,6 +99,20 @@ fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     Err("No configuration file found. Specify via --config, DDNS_CONFIG_PATH, or ~/.config/ddns-monitor/config.toml".to_string())
 }
 
+/// Returns whether a `DDNS_CLOUDFLARE_BASE_URL` override uses HTTPS or a loopback HTTP origin.
+fn is_allowed_cf_base_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("https://") {
+        return !rest.is_empty();
+    }
+    for prefix in ["http://127.0.0.1", "http://[::1]", "http://localhost"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return rest.is_empty() || rest.starts_with(':') || rest.starts_with('/');
+        }
+    }
+    false
+}
+
 fn main() {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
@@ -136,6 +150,26 @@ fn main() {
         }
     };
 
+    // Why: DDNS_CLOUDFLARE_BASE_URL is an internal test seam so black-box CLI tests can
+    // target a local mock server without altering CLI flags or the config schema.
+    // Restricting overrides to HTTPS or loopback HTTP prevents accidentally redirecting
+    // the Cloudflare Bearer token over plaintext to a non-loopback host.
+    let cf_base_url = std::env::var("DDNS_CLOUDFLARE_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref url) = cf_base_url
+        && !is_allowed_cf_base_url(url)
+    {
+        log::error!(
+            "Invalid DDNS_CLOUDFLARE_BASE_URL: must use https:// or loopback http:// origin"
+        );
+        eprintln!(
+            "Configuration error: DDNS_CLOUDFLARE_BASE_URL must use https:// or loopback http:// origin"
+        );
+        std::process::exit(1);
+    }
+
     let timeout = Duration::from_secs(config.ip_providers.timeout_secs);
     let mut updaters: Vec<Box<dyn DdnsUpdater>> = Vec::new();
     for sub in &config.subscribers {
@@ -169,12 +203,17 @@ fn main() {
                     }
                 };
                 let zone = sub.zone.as_deref().unwrap_or(&sub.domain).trim();
-                updaters.push(Box::new(CloudflareUpdater::new(
-                    &sub.domain,
-                    zone,
-                    cred_source,
-                    timeout,
-                )));
+                let updater = match cf_base_url.as_deref() {
+                    Some(url) => CloudflareUpdater::with_base_url(
+                        &sub.domain,
+                        zone,
+                        cred_source,
+                        url,
+                        timeout,
+                    ),
+                    None => CloudflareUpdater::new(&sub.domain, zone, cred_source, timeout),
+                };
+                updaters.push(Box::new(updater));
             }
             unknown => {
                 log::error!("Unsupported DDNS provider: '{}'", unknown);

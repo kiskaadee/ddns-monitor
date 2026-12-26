@@ -12,6 +12,7 @@ pub const DEFAULT_DYNU_ENDPOINT: &str = "https://api.dynu.com/nic/update";
 /// Communicates directly with the Dynu IP update protocol, eliminating
 /// the external `ddclient` daemon dependency.
 pub struct DynuUpdater {
+    name: String,
     domain: String,
     credential: String,
     endpoint: String,
@@ -34,6 +35,7 @@ impl DynuUpdater {
             .build();
         let agent = Agent::new_with_config(config);
         Self {
+            name: format!("dynu:{}", domain),
             domain: domain.to_string(),
             credential: credential.to_string(),
             endpoint: endpoint.into(),
@@ -43,8 +45,9 @@ impl DynuUpdater {
 }
 
 impl DdnsUpdater for DynuUpdater {
+    /// Returns the provider-prefixed subscriber identifier (e.g. `"dynu:example.com"`).
     fn name(&self) -> &str {
-        &self.domain
+        &self.name
     }
 
     fn update(&self, ip: Ipv4Addr) -> Result<(), UpdateError> {
@@ -64,7 +67,7 @@ impl DdnsUpdater for DynuUpdater {
             .call();
 
         let mut response = resp.map_err(|e| UpdateError::NetworkError {
-            provider: format!("dynu:{}", self.domain),
+            provider: self.name.clone(),
             details: e.to_string(),
         })?;
 
@@ -73,7 +76,7 @@ impl DdnsUpdater for DynuUpdater {
             .body_mut()
             .read_to_string()
             .map_err(|e| UpdateError::NetworkError {
-                provider: format!("dynu:{}", self.domain),
+                provider: self.name.clone(),
                 details: format!("Failed reading response: {}", e),
             })?;
 
@@ -82,7 +85,7 @@ impl DdnsUpdater for DynuUpdater {
 
         if !status_code.is_success() {
             return Err(UpdateError::NetworkError {
-                provider: format!("dynu:{}", self.domain),
+                provider: self.name.clone(),
                 details: format!("HTTP {} from Dynu: {}", status_code, trimmed),
             });
         }
@@ -92,12 +95,12 @@ impl DdnsUpdater for DynuUpdater {
             Ok(())
         } else if trimmed.starts_with("badauth") {
             Err(UpdateError::AuthError {
-                provider: format!("dynu:{}", self.domain),
+                provider: self.name.clone(),
                 details: "Invalid Dynu credentials or password".to_string(),
             })
         } else {
             Err(UpdateError::ProviderRejected {
-                provider: format!("dynu:{}", self.domain),
+                provider: self.name.clone(),
                 message: trimmed.to_string(),
             })
         }

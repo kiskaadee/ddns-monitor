@@ -8,6 +8,7 @@ use ddns_monitor::service::{IpMonitorService, RunOutcome};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +46,44 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn write_config(dir: &Path, body: &str) -> PathBuf {
+    let cfg_path = dir.join("config.toml");
+    fs::write(&cfg_path, body).expect("write test config");
+    cfg_path
+}
+
+fn mock_cf_zone(server: &mut mockito::Server, zone: &str, zone_id: &str) -> mockito::Mock {
+    server
+        .mock("GET", "/zones")
+        .match_query(mockito::Matcher::UrlEncoded("name".into(), zone.into()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(
+            r#"{{"success":true,"result":[{{"id":"{zone_id}"}}],"errors":[]}}"#
+        ))
+        .create()
+}
+
+fn mock_cf_record(
+    server: &mut mockito::Server,
+    zone_id: &str,
+    domain: &str,
+    content: &str,
+) -> mockito::Mock {
+    server
+        .mock("GET", format!("/zones/{zone_id}/dns_records").as_str())
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("type".into(), "A".into()),
+            mockito::Matcher::UrlEncoded("name".into(), domain.into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(
+            r#"{{"success":true,"result":[{{"id":"rec-1","content":"{content}"}}],"errors":[]}}"#
+        ))
+        .create()
+}
+
 #[test]
 fn test_end_to_end_wireup() {
     let mut ip_server = mockito::Server::new();
@@ -62,12 +101,12 @@ fn test_end_to_end_wireup() {
         .with_body("good 93.184.216.34\n")
         .create();
 
-    let temp_dir = std::env::temp_dir().join("ddns_e2e_test");
-    let _ = fs::remove_dir_all(&temp_dir);
-    fs::create_dir_all(&temp_dir).unwrap();
-
-    let state_path = temp_dir.join("state.json");
-    let history_path = temp_dir.join("history.jsonl");
+    let temp_dir = TempDirGuard::new("e2e_wireup");
+    let state_path = temp_dir.path().join("state.json");
+    let history_path = temp_dir.path().join("history.jsonl");
+    let cred_path = temp_dir.path().join("dynu_secret");
+    // Why: use credentials_file instead of mutating process-wide env vars (avoids unsafe set_var).
+    fs::write(&cred_path, "super_secret\n").expect("write cred file");
 
     let toml_content = format!(
         r#"
@@ -78,14 +117,11 @@ timeout_secs = 2
 [[subscribers]]
 provider = "dynu"
 domain = "mytest.dyndns.org"
-credentials_env = "E2E_DYNU_SECRET"
+credentials_file = "{}"
 "#,
-        ip_server.url()
+        ip_server.url(),
+        cred_path.display()
     );
-
-    unsafe {
-        std::env::set_var("E2E_DYNU_SECRET", "super_secret");
-    }
 
     let config = AppConfig::from_toml(&toml_content).unwrap();
 
@@ -127,9 +163,18 @@ credentials_env = "E2E_DYNU_SECRET"
         other => panic!("Expected Updated, got {:?}", other),
     }
 
-    // Verify files created on disk
     assert!(state_path.exists());
     assert!(history_path.exists());
+    let state_content = fs::read_to_string(&state_path).expect("read state.json");
+    let history_content = fs::read_to_string(&history_path).expect("read history.jsonl");
+    assert!(
+        state_content.contains("93.184.216.34"),
+        "state.json missing expected IP:\n{state_content}"
+    );
+    assert!(
+        history_content.contains("93.184.216.34"),
+        "history.jsonl missing expected IP:\n{history_content}"
+    );
 
     // Second run: IP hasn't changed -> NoChange outcome
     let second_outcome = service.run().expect("second run succeeds");
@@ -139,39 +184,33 @@ credentials_env = "E2E_DYNU_SECRET"
         }
         other => panic!("Expected NoChange, got {:?}", other),
     }
-
-    unsafe {
-        std::env::remove_var("E2E_DYNU_SECRET");
-    }
-    let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
 fn test_cli_exits_75_when_all_ip_providers_fail() {
     let bin = env!("CARGO_BIN_EXE_ddns-monitor");
-    let temp_dir = std::env::temp_dir().join("ddns_cli_exit75_test");
-    let _ = fs::remove_dir_all(&temp_dir);
-    fs::create_dir_all(&temp_dir).unwrap();
+    let temp_dir = TempDirGuard::new("exit_75_ip_fail");
+    let state_path = temp_dir.path().join("state.json");
+    let history_path = temp_dir.path().join("history.jsonl");
 
-    let cfg_path = temp_dir.join("config.toml");
-    let state_path = temp_dir.join("state.json");
-    let history_path = temp_dir.join("history.jsonl");
+    // Why: use a local mock returning HTTP 500 instead of binding/dropping an ephemeral port
+    // so failure is 100% deterministic with no TOCTOU port-reuse race.
+    let mut ip_server = mockito::Server::new();
+    let m_ip = ip_server
+        .mock("GET", "/ip")
+        .with_status(500)
+        .expect(1)
+        .create();
 
-    // Pick a closed local port by binding and dropping a TcpListener
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
-
-    fs::write(
-        &cfg_path,
-        format!(
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
             r#"
 state_path = "{}"
 history_path = "{}"
 
 [ip_providers]
-urls = ["http://127.0.0.1:{}/ip"]
+urls = ["{}/ip"]
 timeout_secs = 1
 
 [[subscribers]]
@@ -181,12 +220,11 @@ credentials_env = "UNUSED_CF_TOKEN"
 "#,
             state_path.display(),
             history_path.display(),
-            port
+            ip_server.url()
         ),
-    )
-    .unwrap();
+    );
 
-    let output = std::process::Command::new(bin)
+    let output = Command::new(bin)
         .args(["--config", cfg_path.to_str().unwrap()])
         .output()
         .expect("run ddns-monitor");
@@ -197,31 +235,35 @@ credentials_env = "UNUSED_CF_TOKEN"
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-
-    let _ = fs::remove_dir_all(&temp_dir);
+    m_ip.assert();
 }
 
 #[test]
-fn test_cli_help_and_check_flag_behavior() {
+fn test_cli_help_prints_usage_and_exit_codes() {
     let bin = env!("CARGO_BIN_EXE_ddns-monitor");
 
-    let help = std::process::Command::new(bin)
-        .arg("--help")
-        .output()
-        .expect("run --help");
-    assert_eq!(help.status.code(), Some(0));
-    let stdout = String::from_utf8_lossy(&help.stdout);
-    assert!(stdout.contains("Usage: ddns-monitor"));
-    assert!(stdout.contains("--check"));
-    assert!(stdout.contains("75"));
+    for flag in ["--help", "-h"] {
+        let help = Command::new(bin)
+            .arg(flag)
+            .output()
+            .unwrap_or_else(|e| panic!("run {flag}: {e}"));
+        assert_eq!(help.status.code(), Some(0), "flag {flag}");
+        let stdout = String::from_utf8_lossy(&help.stdout);
+        assert!(
+            stdout.contains("Usage: ddns-monitor"),
+            "flag {flag}: {stdout}"
+        );
+        assert!(stdout.contains("--check"), "flag {flag}: {stdout}");
+        assert!(stdout.contains("75"), "flag {flag}: {stdout}");
+    }
+}
 
-    let temp_dir = std::env::temp_dir().join("ddns_cli_check_test");
-    let _ = fs::remove_dir_all(&temp_dir);
-    fs::create_dir_all(&temp_dir).unwrap();
-    let cfg_path = temp_dir.join("config.toml");
-
-    fs::write(
-        &cfg_path,
+#[test]
+fn test_cli_check_missing_credential_exits_1() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("check_missing_cred");
+    let cfg_path = write_config(
+        temp_dir.path(),
         r#"
 [ip_providers]
 urls = ["http://127.0.0.1:9/ip"]
@@ -232,32 +274,34 @@ provider = "cloudflare"
 domain = "example.com"
 credentials_env = "MISSING_CHECK_TOKEN_XYZ"
 "#,
-    )
-    .unwrap();
+    );
 
-    let check = std::process::Command::new(bin)
+    let output = Command::new(bin)
         .args(["--check", "--config", cfg_path.to_str().unwrap()])
         .env_remove("MISSING_CHECK_TOKEN_XYZ")
         .output()
         .expect("run --check");
-    assert_eq!(
-        check.status.code(),
-        Some(1),
-        "missing credential should fail with exit 1, not 75"
-    );
 
-    let _ = fs::remove_dir_all(&temp_dir);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "missing credential should fail with exit 1, not 75; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Missing required environment variable 'MISSING_CHECK_TOKEN_XYZ'"),
+        "expected stderr to mention missing credential, got:\n{stderr}"
+    );
 }
 
 #[test]
 fn test_cli_check_empty_subscribers_reports_explicit_message() {
     let bin = env!("CARGO_BIN_EXE_ddns-monitor");
     let temp_dir = TempDirGuard::new("check_empty_subscribers");
-    let cfg_path = temp_dir.path().join("config.toml");
 
     // Why: keep `subscribers = []` before `[ip_providers]` so TOML binds it to the root table.
-    fs::write(
-        &cfg_path,
+    let cfg_path = write_config(
+        temp_dir.path(),
         r#"
 subscribers = []
 
@@ -265,10 +309,9 @@ subscribers = []
 urls = ["http://127.0.0.1:9/ip"]
 timeout_secs = 1
 "#,
-    )
-    .expect("write empty-subscriber config");
+    );
 
-    let output = std::process::Command::new(bin)
+    let output = Command::new(bin)
         .args(["--check", "--config", cfg_path.to_str().unwrap()])
         .env("RUST_LOG", "info")
         .output()
@@ -290,10 +333,8 @@ timeout_secs = 1
 fn test_cli_check_dynu_logs_skipped_not_succeeded() {
     let bin = env!("CARGO_BIN_EXE_ddns-monitor");
     let temp_dir = TempDirGuard::new("check_dynu_skipped");
-    let cfg_path = temp_dir.path().join("config.toml");
-
-    fs::write(
-        &cfg_path,
+    let cfg_path = write_config(
+        temp_dir.path(),
         r#"
 [ip_providers]
 urls = ["http://127.0.0.1:9/ip"]
@@ -304,11 +345,10 @@ provider = "dynu"
 domain = "home.example.org"
 credentials_env = "DYNU_CHECK_TEST_TOKEN"
 "#,
-    )
-    .expect("write dynu subscriber config");
+    );
 
     // Why: pass the test secret via child `.env(...)` instead of mutating process-wide env.
-    let output = std::process::Command::new(bin)
+    let output = Command::new(bin)
         .args(["--check", "--config", cfg_path.to_str().unwrap()])
         .env("RUST_LOG", "info")
         .env("DYNU_CHECK_TEST_TOKEN", "dummy-never-print")
@@ -330,7 +370,479 @@ credentials_env = "DYNU_CHECK_TEST_TOKEN"
         "dynu check must not report misleading passed summary, got:\n{stderr}"
     );
     assert!(
+        stderr.contains("Check skipped for 'dynu:home.example.org' (no remote check supported)"),
+        "expected CR-11 dynu updater name in skip log, got:\n{stderr}"
+    );
+    assert!(
         stderr.contains("Check complete: 0 passed, 1 skipped."),
         "expected 'Check complete: 0 passed, 1 skipped.', got:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_check_cloudflare_success_exits_0() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("check_cf_ok");
+    let mut cf_server = mockito::Server::new();
+    let m_zone = mock_cf_zone(&mut cf_server, "example.com", "zone-1");
+    let m_rec = mock_cf_record(&mut cf_server, "zone-1", "home.example.com", "203.0.113.10");
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        r#"
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "home.example.com"
+zone = "example.com"
+credentials_env = "CF_CHECK_OK_TOKEN"
+"#,
+    );
+
+    let output = Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_CHECK_OK_TOKEN", "secret-cf-ok")
+        .output()
+        .expect("run --check cloudflare success");
+
+    m_zone.assert();
+    m_rec.assert();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.contains("All 1 subscriber check(s) passed."),
+        "expected success summary, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("secret-cf-ok"),
+        "stderr leaked token:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_check_all_network_errors_exits_75() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("check_cf_net_err");
+    let mut cf_server = mockito::Server::new();
+    let m_z1 = cf_server
+        .mock("GET", "/zones")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "name".into(),
+            "one.example.com".into(),
+        ))
+        .with_status(500)
+        .create();
+    let m_z2 = cf_server
+        .mock("GET", "/zones")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "name".into(),
+            "two.example.com".into(),
+        ))
+        .with_status(429)
+        .create();
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        r#"
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "one.example.com"
+credentials_env = "CF_NET_ERR_TOKEN"
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "two.example.com"
+credentials_env = "CF_NET_ERR_TOKEN"
+"#,
+    );
+
+    let output = Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_NET_ERR_TOKEN", "secret-cf-net")
+        .output()
+        .expect("run --check all network errors");
+
+    m_z1.assert();
+    m_z2.assert();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(75), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Temporary failure"),
+        "expected 'Temporary failure' in stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_check_auth_error_exits_1() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("check_cf_auth_err");
+    let mut cf_server = mockito::Server::new();
+    let m_zone = cf_server
+        .mock("GET", "/zones")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "name".into(),
+            "example.com".into(),
+        ))
+        .with_status(401)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}"#,
+        )
+        .create();
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        r#"
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "home.example.com"
+zone = "example.com"
+credentials_env = "CF_AUTH_ERR_TOKEN"
+"#,
+    );
+
+    let output = Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_AUTH_ERR_TOKEN", "super-secret-do-not-leak")
+        .output()
+        .expect("run --check auth error");
+
+    m_zone.assert();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Check failed"),
+        "expected 'Check failed' in stderr, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("super-secret-do-not-leak"),
+        "stderr leaked token:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_check_mixed_network_and_auth_failure_exits_1() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("check_cf_mixed_fail");
+    let mut cf_server = mockito::Server::new();
+    let m_net = cf_server
+        .mock("GET", "/zones")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "name".into(),
+            "net.example.com".into(),
+        ))
+        .with_status(500)
+        .create();
+    let m_auth = cf_server
+        .mock("GET", "/zones")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "name".into(),
+            "auth.example.com".into(),
+        ))
+        .with_status(401)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}"#,
+        )
+        .create();
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        r#"
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "net.example.com"
+credentials_env = "CF_MIXED_FAIL_TOKEN"
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "auth.example.com"
+credentials_env = "CF_MIXED_FAIL_TOKEN"
+"#,
+    );
+
+    let output = Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_MIXED_FAIL_TOKEN", "secret-mixed-fail")
+        .output()
+        .expect("run --check mixed failures");
+
+    m_net.assert();
+    m_auth.assert();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Why: any permanent failure must dominate transient errors so exit code is 1, not 75.
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Temporary failure") && stderr.contains("net.example.com"),
+        "expected network failure for net.example.com, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Check failed") && stderr.contains("auth.example.com"),
+        "expected auth failure for auth.example.com, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("secret-mixed-fail"),
+        "stderr leaked token:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_check_mixed_cloudflare_and_dynu_reports_passed_and_skipped() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("check_mixed_cf_dynu");
+    let mut cf_server = mockito::Server::new();
+    let m_zone = mock_cf_zone(&mut cf_server, "example.com", "zone-mix");
+    let m_rec = mock_cf_record(
+        &mut cf_server,
+        "zone-mix",
+        "app.example.com",
+        "198.51.100.5",
+    );
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        r#"
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "app.example.com"
+zone = "example.com"
+credentials_env = "MIXED_CF_TOKEN"
+
+[[subscribers]]
+provider = "dynu"
+domain = "home.example.org"
+credentials_env = "MIXED_DYNU_TOKEN"
+"#,
+    );
+
+    let output = Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("MIXED_CF_TOKEN", "secret-cf-mix")
+        .env("MIXED_DYNU_TOKEN", "secret-dynu-mix")
+        .output()
+        .expect("run --check mixed cloudflare and dynu");
+
+    m_zone.assert();
+    m_rec.assert();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Check complete: 1 passed, 1 skipped."),
+        "expected CR-15 mixed summary, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_check_default_zone_falls_back_to_domain() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("check_default_zone");
+    let mut cf_server = mockito::Server::new();
+    let m_zone = mock_cf_zone(&mut cf_server, "apex.example.com", "zone-apex");
+    let m_rec = mock_cf_record(
+        &mut cf_server,
+        "zone-apex",
+        "apex.example.com",
+        "192.0.2.42",
+    );
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        r#"
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "apex.example.com"
+credentials_env = "CF_APEX_TOKEN"
+"#,
+    );
+
+    let output = Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_APEX_TOKEN", "secret-apex")
+        .output()
+        .expect("run --check default zone fallback");
+
+    m_zone.assert();
+    m_rec.assert();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.contains("All 1 subscriber check(s) passed."),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn test_cli_short_config_flag_works() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("short_config_flag");
+    let cfg_path = write_config(
+        temp_dir.path(),
+        r#"
+subscribers = []
+
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 1
+"#,
+    );
+
+    let output = Command::new(bin)
+        .args(["--check", "-c", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("run with -c");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.contains("No subscribers configured; nothing to check."),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn test_cli_unknown_flag_exits_1() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let output = Command::new(bin)
+        .arg("--bogus-flag")
+        .output()
+        .expect("run with unknown flag");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Unknown argument"),
+        "expected 'Unknown argument' in stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_missing_config_value_exits_1() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let output = Command::new(bin)
+        .arg("--config")
+        .output()
+        .expect("run with missing --config value");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Missing value"),
+        "expected 'Missing value' in stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_ddns_config_path_env_var_works() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("env_config_path");
+    let cfg_path = write_config(
+        temp_dir.path(),
+        r#"
+subscribers = []
+
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 1
+"#,
+    );
+
+    let output = Command::new(bin)
+        .arg("--check")
+        .env("RUST_LOG", "info")
+        .env("DDNS_CONFIG_PATH", &cfg_path)
+        .output()
+        .expect("run with DDNS_CONFIG_PATH");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.contains("No subscribers configured; nothing to check."),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn test_cli_unsupported_provider_exits_1() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("unsupported_provider");
+    let cfg_path = write_config(
+        temp_dir.path(),
+        r#"
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 1
+
+[[subscribers]]
+provider = "duckdns"
+domain = "home.duckdns.org"
+credentials_env = "UNUSED_TOKEN"
+"#,
+    );
+
+    let output = Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .output()
+        .expect("run with unsupported provider");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Unsupported provider"),
+        "expected 'Unsupported provider' in stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_missing_config_file_exits_1() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("missing_config_file");
+    let missing_path = temp_dir.path().join("does-not-exist.toml");
+
+    let output = Command::new(bin)
+        .args(["--config", missing_path.to_str().unwrap()])
+        .output()
+        .expect("run with missing config file");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Configuration error"),
+        "expected 'Configuration error' in stderr, got:\n{stderr}"
     );
 }

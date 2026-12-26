@@ -456,3 +456,49 @@ impl DdnsUpdater for CloudflareUpdater {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_updater() -> CloudflareUpdater {
+        CloudflareUpdater::with_base_url(
+            "example.com",
+            "example.com",
+            CredentialSource::Command(vec!["printf".into(), "%s".into(), "tok".into()]),
+            "https://api.cloudflare.com/client/v4",
+            Duration::from_secs(2),
+        )
+    }
+
+    #[test]
+    fn test_map_ureq_error_classifies_configuration_errors() {
+        let updater = test_updater();
+        let cases = [
+            ("InvalidProxyUrl", ureq::Error::InvalidProxyUrl),
+            (
+                "RequireHttpsOnly",
+                ureq::Error::RequireHttpsOnly("http://example.com".to_string()),
+            ),
+            ("TlsRequired", ureq::Error::TlsRequired),
+        ];
+
+        for (label, err) in cases {
+            let mapped = updater.map_ureq_error(err, "test op");
+            assert!(
+                matches!(mapped, UpdateError::ConfigurationError { .. }),
+                "expected ConfigurationError for {label}, got {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_map_ureq_error_classifies_transport_timeout_as_network_error() {
+        let updater = test_updater();
+        let mapped = updater.map_ureq_error(ureq::Error::Timeout(ureq::Timeout::Global), "test op");
+        assert!(
+            matches!(mapped, UpdateError::NetworkError { .. }),
+            "expected NetworkError for Timeout::Global, got {mapped:?}"
+        );
+    }
+}
