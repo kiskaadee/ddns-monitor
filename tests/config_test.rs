@@ -958,3 +958,89 @@ credentials_env = "FOO"
         err => panic!("Unexpected error type: {:?}", err),
     }
 }
+
+#[test]
+fn test_parse_nixos_generated_toml_shape() {
+    // Why: mirror the exact TOML shape emitted by nixos/module.nix and verified by
+    // flake.nix's checks.<system>.nixos-module (no null fields, provider-scoped
+    // LoadCredential filename, and all three credential modes).
+    let toml_data = r#"
+[ip_providers]
+timeout_secs = 5
+urls = [
+    "https://api.ipify.org",
+    "https://ifconfig.me/ip",
+    "https://icanhazip.com",
+]
+
+[[subscribers]]
+credentials_command = ["/run/current-system/sw/bin/sops", "-d", "--extract", "[\"cloudflare\"][\"api_token\"]", "/run/secrets/cf.yaml"]
+domain = "ssh.example.com"
+provider = "cloudflare"
+zone = "example.com"
+
+[[subscribers]]
+credentials_file = "/run/credentials/ddns-monitor.service/dynu-example.com.secret"
+domain = "example.com"
+provider = "dynu"
+
+[[subscribers]]
+credentials_env = "CF_API_TOKEN"
+domain = "example.com"
+provider = "cloudflare"
+"#;
+
+    assert!(!toml_data.contains("null"));
+
+    let config = AppConfig::from_toml(toml_data).expect("nixos-generated TOML shape should parse");
+    assert_eq!(
+        config.ip_providers.urls,
+        vec![
+            "https://api.ipify.org",
+            "https://ifconfig.me/ip",
+            "https://icanhazip.com",
+        ]
+    );
+    assert_eq!(config.ip_providers.timeout_secs, 5);
+    assert_eq!(config.subscribers.len(), 3);
+
+    let sub0 = &config.subscribers[0];
+    assert_eq!(sub0.provider, "cloudflare");
+    assert_eq!(sub0.domain, "ssh.example.com");
+    assert_eq!(sub0.zone.as_deref(), Some("example.com"));
+    assert_eq!(sub0.credentials_env, None);
+    assert_eq!(sub0.credentials_file, None);
+    assert_eq!(
+        sub0.credentials_command.as_deref(),
+        Some(
+            &[
+                "/run/current-system/sw/bin/sops".to_string(),
+                "-d".to_string(),
+                "--extract".to_string(),
+                r#"["cloudflare"]["api_token"]"#.to_string(),
+                "/run/secrets/cf.yaml".to_string(),
+            ][..]
+        )
+    );
+
+    let sub1 = &config.subscribers[1];
+    assert_eq!(sub1.provider, "dynu");
+    assert_eq!(sub1.domain, "example.com");
+    assert_eq!(sub1.zone, None);
+    assert_eq!(sub1.credentials_env, None);
+    assert_eq!(
+        sub1.credentials_file.as_deref(),
+        Some(Path::new(
+            "/run/credentials/ddns-monitor.service/dynu-example.com.secret"
+        ))
+    );
+    assert_eq!(sub1.credentials_command, None);
+
+    let sub2 = &config.subscribers[2];
+    assert_eq!(sub2.provider, "cloudflare");
+    assert_eq!(sub2.domain, "example.com");
+    assert_eq!(sub2.zone, None);
+    assert_eq!(sub2.credentials_env.as_deref(), Some("CF_API_TOKEN"));
+    assert_eq!(sub2.credentials_file, None);
+    assert_eq!(sub2.credentials_command, None);
+}

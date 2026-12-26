@@ -135,6 +135,108 @@
           };
           doCheck = true;
         };
+
+        # Why: exercise all three credential modes (command + zone, file, env) across
+        # nullable TOML fields, and share "example.com" across two providers to catch
+        # LoadCredential / credentials_file filename collisions.
+        nixos-module =
+          let
+            eval = nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.ddns-monitor
+                {
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = {
+                    device = "none";
+                    fsType = "tmpfs";
+                  };
+                  system.stateVersion = "24.11";
+
+                  services.ddns-monitor = {
+                    enable = true;
+                    package = self.packages.${system}.ddns-monitor;
+                    subscribers = [
+                      {
+                        provider = "cloudflare";
+                        domain = "ssh.example.com";
+                        zone = "example.com";
+                        credentialsCommand = [
+                          "/run/current-system/sw/bin/sops"
+                          "-d"
+                          "--extract"
+                          "[\"cloudflare\"][\"api_token\"]"
+                          "/run/secrets/cf.yaml"
+                        ];
+                      }
+                      {
+                        provider = "dynu";
+                        domain = "example.com";
+                        credentialsFile = "/run/secrets/dynu";
+                      }
+                      {
+                        provider = "cloudflare";
+                        domain = "example.com";
+                        credentialsEnv = "CF_API_TOKEN";
+                      }
+                    ];
+                  };
+                }
+              ];
+            };
+            svc = eval.config.systemd.services.ddns-monitor.serviceConfig;
+            execMatch = builtins.match ".*--config ([^ ]+).*" svc.ExecStart;
+            # Why: builtins.match strips string context, so re-attach only the
+            # generated TOML derivation's context to ensure the sandbox realizes
+            # configFile without pulling in an unrelated full binary build.
+            configCtx = plainPkgs.lib.filterAttrs
+              (k: _: plainPkgs.lib.hasSuffix "-ddns-monitor-config.toml.drv" k)
+              (builtins.getContext svc.ExecStart);
+            configFile =
+              if execMatch == null
+              then throw "Could not extract --config path from ExecStart: ${svc.ExecStart}"
+              else if configCtx == { }
+              then throw "Could not find ddns-monitor-config.toml.drv context in ExecStart: ${svc.ExecStart}"
+              else builtins.appendContext (builtins.head execMatch) configCtx;
+            hasSuccessExit75 =
+              plainPkgs.lib.any (x: toString x == "75") (plainPkgs.lib.toList (svc.SuccessExitStatus or [ ]));
+            hasLoadCredential =
+              builtins.elem
+                "dynu-example.com.secret:/run/secrets/dynu"
+                (plainPkgs.lib.toList (svc.LoadCredential or [ ]));
+          in
+          plainPkgs.runCommand "nixos-module-check" { } ''
+            set -euo pipefail
+            ${plainPkgs.lib.optionalString (!hasSuccessExit75) ''
+              echo "FAIL: systemd service SuccessExitStatus does not contain 75" >&2
+              exit 1
+            ''}
+            ${plainPkgs.lib.optionalString (!hasLoadCredential) ''
+              echo "FAIL: systemd service LoadCredential does not contain dynu-example.com.secret:/run/secrets/dynu" >&2
+              exit 1
+            ''}
+            grep -Fq 'zone = "example.com"' ${configFile} || {
+              echo "FAIL: generated TOML missing zone = \"example.com\"" >&2
+              exit 1
+            }
+            grep -Fq 'credentials_command' ${configFile} || {
+              echo "FAIL: generated TOML missing credentials_command" >&2
+              exit 1
+            }
+            grep -Fq 'credentials_env = "CF_API_TOKEN"' ${configFile} || {
+              echo "FAIL: generated TOML missing credentials_env = \"CF_API_TOKEN\"" >&2
+              exit 1
+            }
+            grep -Fq 'credentials_file = "/run/credentials/ddns-monitor.service/dynu-example.com.secret"' ${configFile} || {
+              echo "FAIL: generated TOML missing provider-scoped credentials_file" >&2
+              exit 1
+            }
+            if grep -Fq 'null' ${configFile}; then
+              echo "FAIL: generated TOML contains null" >&2
+              exit 1
+            fi
+            touch "$out"
+          '';
       };
     };
 }

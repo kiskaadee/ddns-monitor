@@ -4,13 +4,14 @@ let
   cfg = config.services.ddns-monitor;
   tomlFormat = pkgs.formats.toml { };
 
-  # Map subscriber configs to TOML representation
+  # Map subscriber configs to TOML representation.
+  # Why: pkgs.formats.toml rejects null values (`unsupported unit type`), so
+  # every optional field must be omitted via lib.optionalAttrs when unset.
   subscribersConfig = map (sub: {
     inherit (sub) provider domain;
-    credentials_file =
-      if sub.credentialsFile != null
-      then "/run/credentials/ddns-monitor.service/${sub.domain}.secret"
-      else null;
+  } // lib.optionalAttrs (sub.credentialsFile != null) {
+    credentials_file = "/run/credentials/ddns-monitor.service/${sub.provider}-${sub.domain}.secret";
+  } // lib.optionalAttrs (sub.credentialsEnv != null) {
     credentials_env = sub.credentialsEnv;
   } // lib.optionalAttrs (sub.zone != null) {
     inherit (sub) zone;
@@ -27,10 +28,12 @@ let
     subscribers = subscribersConfig;
   };
 
-  # Extract LoadCredential strings for systemd
+  # Extract LoadCredential strings for systemd.
+  # Why: prefix with sub.provider to prevent filename collisions when multiple
+  # providers target the same domain.
   credentialLoads = lib.concatMap (sub:
     lib.optional (sub.credentialsFile != null)
-      "${sub.domain}.secret:${sub.credentialsFile}"
+      "${sub.provider}-${sub.domain}.secret:${sub.credentialsFile}"
   ) cfg.subscribers;
 
 in
@@ -120,7 +123,13 @@ in
           credentialsCommand = lib.mkOption {
             type = lib.types.nullOr (lib.types.listOf lib.types.str);
             default = null;
-            description = "Argv command (executed directly, no shell) whose stdout yields the credential.";
+            description = ''
+              Argv command (executed directly, no shell) whose stdout yields the credential.
+              Executables must use absolute paths because systemd runs with a minimal PATH.
+              Note that ProtectHome = true blocks reading keys under /root or /home; store
+              keys outside home directories (e.g. /run/secrets or LoadCredential) or override
+              with systemd.services.ddns-monitor.serviceConfig.ProtectHome = lib.mkForce false;.
+            '';
           };
         };
       });
@@ -142,12 +151,18 @@ in
         StateDirectory = "ddns-monitor";
         ExecStart = "${cfg.package}/bin/ddns-monitor --config ${configFile}";
         TimeoutSec = 60;
+        # Why: ddns-monitor exits with EX_TEMPFAIL (75) on transient upstream/network
+        # failures; treating it as a clean exit prevents noisy failed-unit alerts.
+        SuccessExitStatus = [ 75 ];
         LoadCredential = credentialLoads;
 
         # Hardening
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectSystem = "strict";
+        # Why: hardened default blocks /root and /home; credentialsCommand reading keys
+        # there requires moving keys outside home dirs (e.g. /run/secrets / LoadCredential)
+        # or overriding ProtectHome = lib.mkForce false;.
         ProtectHome = true;
         ReadWritePaths = [ "/var/lib/ddns-monitor" ];
       };
