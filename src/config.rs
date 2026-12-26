@@ -1,8 +1,162 @@
 use serde::Deserialize;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::domain::errors::ConfigError;
+
+/// Default timeout for credential resolution commands when called standalone.
+const DEFAULT_CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Source from which a subscriber credential is lazily resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialSource {
+    /// Read the credential from an environment variable.
+    Env(String),
+    /// Read the credential from a file on disk.
+    File(PathBuf),
+    /// Execute a command directly (argv, no shell) and read its stdout.
+    Command(Vec<String>),
+}
+
+impl CredentialSource {
+    /// Resolves the credential value, trimming surrounding whitespace and
+    /// rejecting empty strings. For `Command`, enforces `timeout`, inherits
+    /// `stderr`, rejects literal `"null"`, and never includes stdout in errors.
+    pub fn resolve(&self, timeout: Duration) -> Result<String, ConfigError> {
+        match self {
+            CredentialSource::Env(var) => {
+                let val = std::env::var(var).map_err(|source| ConfigError::MissingEnvVar {
+                    var: var.clone(),
+                    source,
+                })?;
+                let trimmed = val.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "Environment variable '{}' is empty",
+                        var
+                    )));
+                }
+                Ok(trimmed)
+            }
+            CredentialSource::File(path) => {
+                let content = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+                    path: path.to_string_lossy().to_string(),
+                    source,
+                })?;
+                let trimmed = content.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "Credential file '{}' is empty",
+                        path.display()
+                    )));
+                }
+                Ok(trimmed)
+            }
+            CredentialSource::Command(argv) => {
+                if argv.is_empty() || argv[0].trim().is_empty() {
+                    return Err(ConfigError::Validation(
+                        "credentials_command cannot be empty".to_string(),
+                    ));
+                }
+
+                let program = &argv[0];
+                let mut child = Command::new(program)
+                    .args(&argv[1..])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .map_err(|source| ConfigError::Io {
+                        path: program.clone(),
+                        source,
+                    })?;
+
+                let mut stdout_pipe = child.stdout.take().ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "Failed to capture stdout for credential command '{}'",
+                        program
+                    ))
+                })?;
+
+                let reader = thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let res = stdout_pipe.read_to_end(&mut buf);
+                    (buf, res)
+                });
+
+                let start = Instant::now();
+                let poll_interval = Duration::from_millis(25);
+                let status = loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => break status,
+                        Ok(None) => {
+                            if start.elapsed() >= timeout {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                let _ = reader.join();
+                                return Err(ConfigError::Validation(format!(
+                                    "Credential command '{}' timed out after {:?}",
+                                    program, timeout
+                                )));
+                            }
+                            thread::sleep(poll_interval);
+                        }
+                        Err(source) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let _ = reader.join();
+                            return Err(ConfigError::Io {
+                                path: program.clone(),
+                                source,
+                            });
+                        }
+                    }
+                };
+
+                let (raw_bytes, read_res) = reader.join().map_err(|_| {
+                    ConfigError::Validation(format!(
+                        "Failed reading stdout from credential command '{}'",
+                        program
+                    ))
+                })?;
+
+                if let Err(source) = read_res {
+                    return Err(ConfigError::Io {
+                        path: program.clone(),
+                        source,
+                    });
+                }
+
+                if !status.success() {
+                    return Err(ConfigError::Validation(format!(
+                        "Credential command '{}' exited with status {}",
+                        program, status
+                    )));
+                }
+
+                let raw = String::from_utf8(raw_bytes).map_err(|_| {
+                    ConfigError::Validation(format!(
+                        "Credential command '{}' produced invalid UTF-8 output",
+                        program
+                    ))
+                })?;
+
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() || trimmed == "null" {
+                    return Err(ConfigError::Validation(format!(
+                        "Credential command '{}' returned an empty or null value",
+                        program
+                    )));
+                }
+
+                Ok(trimmed)
+            }
+        }
+    }
+}
 
 /// Configuration for the public IP discovery checkers.
 #[derive(Debug, Clone, Deserialize)]
@@ -22,61 +176,60 @@ fn default_timeout_secs() -> u64 {
 /// Configuration for an individual DDNS subscriber.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SubscriberConfig {
-    /// Provider type ("dynu", etc.).
+    /// Provider type ("dynu", "cloudflare", etc.).
     pub provider: String,
 
     /// Domain name to update.
     pub domain: String,
 
+    /// Optional root zone name (e.g. "roadtotech.me" for "ssh.roadtotech.me").
+    #[serde(default)]
+    pub zone: Option<String>,
+
     /// Environment variable name holding the credential or API key.
+    #[serde(default)]
     pub credentials_env: Option<String>,
 
     /// Path to a secret file containing the credential.
+    #[serde(default)]
     pub credentials_file: Option<PathBuf>,
+
+    /// Command argv (executed directly, no shell) whose stdout yields the credential.
+    #[serde(default)]
+    pub credentials_command: Option<Vec<String>>,
 }
 
 impl SubscriberConfig {
-    /// Resolves the credential for this subscriber from the environment
-    /// or from a file.
-    pub fn resolve_credential(&self) -> Result<String, ConfigError> {
+    /// Returns the configured credential source in priority order:
+    /// `credentials_env` -> `credentials_file` -> `credentials_command`.
+    pub fn credential_source(&self) -> Result<CredentialSource, ConfigError> {
         if let Some(ref env_var) = self.credentials_env {
-            match std::env::var(env_var) {
-                Ok(val) => {
-                    let trimmed = val.trim().to_string();
-                    if !trimmed.is_empty() {
-                        return Ok(trimmed);
-                    }
-                }
-                Err(e) => {
-                    if self.credentials_file.is_none() {
-                        return Err(ConfigError::MissingEnvVar {
-                            var: env_var.clone(),
-                            source: e,
-                        });
-                    }
-                }
-            }
+            return Ok(CredentialSource::Env(env_var.clone()));
         }
 
         if let Some(ref file_path) = self.credentials_file {
-            let content = fs::read_to_string(file_path).map_err(|source| ConfigError::Io {
-                path: file_path.to_string_lossy().to_string(),
-                source,
-            })?;
-            let trimmed = content.trim().to_string();
-            if trimmed.is_empty() {
+            return Ok(CredentialSource::File(file_path.clone()));
+        }
+
+        if let Some(ref argv) = self.credentials_command {
+            if argv.is_empty() || argv[0].trim().is_empty() {
                 return Err(ConfigError::Validation(format!(
-                    "Credential file '{}' is empty",
-                    file_path.display()
+                    "Subscriber for domain '{}' has empty credentials_command",
+                    self.domain
                 )));
             }
-            return Ok(trimmed);
+            return Ok(CredentialSource::Command(argv.clone()));
         }
 
         Err(ConfigError::Validation(format!(
-            "Subscriber for domain '{}' must specify either 'credentials_env' or 'credentials_file'",
+            "Subscriber for domain '{}' must specify credentials_env, credentials_file, or credentials_command",
             self.domain
         )))
+    }
+
+    /// Resolves the credential eagerly using the default timeout.
+    pub fn resolve_credential(&self) -> Result<String, ConfigError> {
+        self.credential_source()?.resolve(DEFAULT_CREDENTIAL_TIMEOUT)
     }
 }
 
@@ -95,6 +248,38 @@ pub struct AppConfig {
 
     /// Optional explicit path to the JSONL history audit log.
     pub history_path: Option<PathBuf>,
+}
+
+/// Resolves a runtime data file path using precedence:
+/// explicit override -> `STATE_DIRECTORY` -> `XDG_STATE_HOME` -> `$HOME/.local/state` -> `/var/lib/ddns-monitor`.
+pub fn resolve_data_file(
+    explicit: Option<&Path>,
+    state_dir: Option<&str>,
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+    filename: &str,
+) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+
+    if let Some(dir) = state_dir.filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join(filename);
+    }
+
+    if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("ddns-monitor").join(filename);
+    }
+
+    if let Some(home_dir) = home.filter(|s| !s.is_empty()) {
+        return PathBuf::from(home_dir)
+            .join(".local")
+            .join("state")
+            .join("ddns-monitor")
+            .join(filename);
+    }
+
+    PathBuf::from("/var/lib/ddns-monitor").join(filename)
 }
 
 impl AppConfig {
@@ -135,9 +320,28 @@ impl AppConfig {
                     "Subscriber domain cannot be empty".to_string(),
                 ));
             }
-            if sub.credentials_env.is_none() && sub.credentials_file.is_none() {
+            if let Some(ref zone) = sub.zone
+                && zone.trim().is_empty()
+            {
                 return Err(ConfigError::Validation(format!(
-                    "Subscriber for domain '{}' must have credentials_env or credentials_file",
+                    "Subscriber zone for domain '{}' cannot be empty",
+                    sub.domain
+                )));
+            }
+            if let Some(ref argv) = sub.credentials_command
+                && (argv.is_empty() || argv[0].trim().is_empty())
+            {
+                return Err(ConfigError::Validation(format!(
+                    "Subscriber credentials_command for domain '{}' cannot be empty",
+                    sub.domain
+                )));
+            }
+            if sub.credentials_env.is_none()
+                && sub.credentials_file.is_none()
+                && sub.credentials_command.is_none()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "Subscriber for domain '{}' must have credentials_env, credentials_file, or credentials_command",
                     sub.domain
                 )));
             }
@@ -146,43 +350,25 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Returns the resolved state file path (config override -> systemd StateDirectory -> XDG).
+    /// Returns the resolved state file path (config override -> systemd StateDirectory -> XDG_STATE_HOME -> $HOME/.local/state).
     pub fn resolve_state_path(&self) -> PathBuf {
-        if let Some(ref path) = self.state_path {
-            return path.clone();
-        }
-
-        if let Ok(state_dir) = std::env::var("STATE_DIRECTORY") {
-            return PathBuf::from(state_dir).join("state.json");
-        }
-
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("ddns-monitor")
-                .join("state.json");
-        }
-
-        PathBuf::from("/var/lib/ddns-monitor/state.json")
+        resolve_data_file(
+            self.state_path.as_deref(),
+            std::env::var("STATE_DIRECTORY").ok().as_deref(),
+            std::env::var("XDG_STATE_HOME").ok().as_deref(),
+            std::env::var("HOME").ok().as_deref(),
+            "state.json",
+        )
     }
 
-    /// Returns the resolved history file path (config override -> systemd StateDirectory -> XDG).
+    /// Returns the resolved history file path (config override -> systemd StateDirectory -> XDG_STATE_HOME -> $HOME/.local/state).
     pub fn resolve_history_path(&self) -> PathBuf {
-        if let Some(ref path) = self.history_path {
-            return path.clone();
-        }
-
-        if let Ok(state_dir) = std::env::var("STATE_DIRECTORY") {
-            return PathBuf::from(state_dir).join("history.jsonl");
-        }
-
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("ddns-monitor")
-                .join("history.jsonl");
-        }
-
-        PathBuf::from("/var/lib/ddns-monitor/history.jsonl")
+        resolve_data_file(
+            self.history_path.as_deref(),
+            std::env::var("STATE_DIRECTORY").ok().as_deref(),
+            std::env::var("XDG_STATE_HOME").ok().as_deref(),
+            std::env::var("HOME").ok().as_deref(),
+            "history.jsonl",
+        )
     }
 }

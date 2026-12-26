@@ -109,3 +109,106 @@ credentials_env = "E2E_DYNU_SECRET"
     }
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_cli_exits_75_when_all_ip_providers_fail() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = std::env::temp_dir().join("ddns_cli_exit75_test");
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let cfg_path = temp_dir.join("config.toml");
+    let state_path = temp_dir.join("state.json");
+    let history_path = temp_dir.join("history.jsonl");
+
+    // Pick a closed local port by binding and dropping a TcpListener
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+state_path = "{}"
+history_path = "{}"
+
+[ip_providers]
+urls = ["http://127.0.0.1:{}/ip"]
+timeout_secs = 1
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "example.com"
+credentials_env = "UNUSED_CF_TOKEN"
+"#,
+            state_path.display(),
+            history_path.display(),
+            port
+        ),
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .output()
+        .expect("run ddns-monitor");
+
+    assert_eq!(
+        output.status.code(),
+        Some(75),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_cli_help_and_check_flag_behavior() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+
+    let help = std::process::Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert_eq!(help.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("Usage: ddns-monitor"));
+    assert!(stdout.contains("--check"));
+    assert!(stdout.contains("75"));
+
+    let temp_dir = std::env::temp_dir().join("ddns_cli_check_test");
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    let cfg_path = temp_dir.join("config.toml");
+
+    fs::write(
+        &cfg_path,
+        r#"
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 1
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "example.com"
+credentials_env = "MISSING_CHECK_TOKEN_XYZ"
+"#,
+    )
+    .unwrap();
+
+    let check = std::process::Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env_remove("MISSING_CHECK_TOKEN_XYZ")
+        .output()
+        .expect("run --check");
+    assert_eq!(
+        check.status.code(),
+        Some(1),
+        "missing credential should fail with exit 1, not 75"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

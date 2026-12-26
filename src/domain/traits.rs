@@ -17,6 +17,11 @@ pub trait DdnsUpdater: Send + Sync {
 
     /// Dispatches the update to the DNS provider.
     fn update(&self, ip: Ipv4Addr) -> Result<(), UpdateError>;
+
+    /// Dry-run check verifying credentials and target DNS records without modifying them.
+    fn check(&self) -> Result<(), UpdateError> {
+        Ok(())
+    }
 }
 
 /// Contract for persisting and loading the monitor state across runs.

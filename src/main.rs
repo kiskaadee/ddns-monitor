@@ -2,21 +2,74 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ddns_monitor::config::AppConfig;
+use ddns_monitor::domain::errors::{ResolveError, UpdateError};
 use ddns_monitor::domain::traits::DdnsUpdater;
 use ddns_monitor::infra::history_store::JsonlHistoryRepository;
 use ddns_monitor::infra::http_resolver::HttpIpResolver;
 use ddns_monitor::infra::state_store::JsonStateRepository;
+use ddns_monitor::plugins::cloudflare::CloudflareUpdater;
 use ddns_monitor::plugins::dynu::DynuUpdater;
-use ddns_monitor::service::{IpMonitorService, RunOutcome};
+use ddns_monitor::service::{IpMonitorService, RunOutcome, ServiceError};
 
-fn find_config_path() -> Result<PathBuf, String> {
+/// BSD sysexits EX_TEMPFAIL — signals transient/offline failure so systemd
+/// timers can treat it softly via `SuccessExitStatus = [ 75 ]`.
+const EX_TEMPFAIL: i32 = 75;
+
+struct CliArgs {
+    config_path: Option<PathBuf>,
+    check_mode: bool,
+    show_help: bool,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
     let args: Vec<String> = std::env::args().collect();
+    let mut config_path = None;
+    let mut check_mode = false;
+    let mut show_help = false;
+
     let mut i = 1;
     while i < args.len() {
-        if (args[i] == "-c" || args[i] == "--config") && i + 1 < args.len() {
-            return Ok(PathBuf::from(&args[i + 1]));
+        match args[i].as_str() {
+            "-c" | "--config" => {
+                if i + 1 >= args.len() {
+                    return Err(format!("Missing value for {}", args[i]));
+                }
+                config_path = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--check" => check_mode = true,
+            "-h" | "--help" => show_help = true,
+            other => return Err(format!("Unknown argument: {}", other)),
         }
         i += 1;
+    }
+
+    Ok(CliArgs {
+        config_path,
+        check_mode,
+        show_help,
+    })
+}
+
+fn print_help() {
+    println!(
+        "Usage: ddns-monitor [OPTIONS]\n\
+         \n\
+         Options:\n\
+         \x20 -c, --config <PATH>  Path to TOML configuration file\n\
+         \x20     --check          Verify credentials and DNS records without updating\n\
+         \x20 -h, --help           Show this help message and exit\n\
+         \n\
+         Exit codes:\n\
+         \x20 0   Success (updated, no change, or check passed)\n\
+         \x20 1   Configuration, authentication, or update failure\n\
+         \x20 75  Temporary/offline failure (EX_TEMPFAIL)"
+    );
+}
+
+fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        return Ok(path);
     }
 
     if let Ok(env_path) = std::env::var("DDNS_CONFIG_PATH") {
@@ -48,9 +101,23 @@ fn find_config_path() -> Result<PathBuf, String> {
 
 fn main() {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
+
+    let cli = match parse_args() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    if cli.show_help {
+        print_help();
+        std::process::exit(0);
+    }
+
     log::info!("ddns-monitor starting");
 
-    let config_path = match find_config_path() {
+    let config_path = match resolve_config_path(cli.config_path) {
         Ok(path) => path,
         Err(e) => {
             log::error!("{}", e);
@@ -70,10 +137,6 @@ fn main() {
     };
 
     let timeout = Duration::from_secs(config.ip_providers.timeout_secs);
-    let resolver = HttpIpResolver::new(config.ip_providers.urls.clone(), timeout);
-    let state_repo = JsonStateRepository::new(config.resolve_state_path());
-    let history_repo = JsonlHistoryRepository::new(config.resolve_history_path());
-
     let mut updaters: Vec<Box<dyn DdnsUpdater>> = Vec::new();
     for sub in &config.subscribers {
         match sub.provider.as_str() {
@@ -92,6 +155,27 @@ fn main() {
                     timeout,
                 )));
             }
+            "cloudflare" => {
+                let cred_source = match sub.credential_source() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::error!(
+                            "Invalid credential configuration for '{}': {}",
+                            sub.domain,
+                            e
+                        );
+                        eprintln!("Credential config error for {}: {}", sub.domain, e);
+                        std::process::exit(1);
+                    }
+                };
+                let zone = sub.zone.as_deref().unwrap_or(&sub.domain).trim();
+                updaters.push(Box::new(CloudflareUpdater::new(
+                    &sub.domain,
+                    zone,
+                    cred_source,
+                    timeout,
+                )));
+            }
             unknown => {
                 log::error!("Unsupported DDNS provider: '{}'", unknown);
                 eprintln!("Unsupported provider: {}", unknown);
@@ -99,6 +183,44 @@ fn main() {
             }
         }
     }
+
+    if cli.check_mode {
+        let mut total_failures = 0usize;
+        let mut network_failures = 0usize;
+
+        for updater in &updaters {
+            let name = updater.name().to_string();
+            match updater.check() {
+                Ok(()) => {
+                    log::info!("Check succeeded for '{}'", name);
+                }
+                Err(UpdateError::NetworkError { provider, details }) => {
+                    log::error!("Check hit transient network error for '{}': {}", provider, details);
+                    eprintln!("Temporary failure checking {}: {}", provider, details);
+                    total_failures += 1;
+                    network_failures += 1;
+                }
+                Err(err) => {
+                    log::error!("Check failed for '{}': {}", name, err);
+                    eprintln!("Check failed for {}: {}", name, err);
+                    total_failures += 1;
+                }
+            }
+        }
+
+        if total_failures == 0 {
+            log::info!("All {} subscriber check(s) passed.", updaters.len());
+            std::process::exit(0);
+        } else if network_failures == total_failures {
+            std::process::exit(EX_TEMPFAIL);
+        } else {
+            std::process::exit(1);
+        }
+    }
+
+    let resolver = HttpIpResolver::new(config.ip_providers.urls.clone(), timeout);
+    let state_repo = JsonStateRepository::new(config.resolve_state_path());
+    let history_repo = JsonlHistoryRepository::new(config.resolve_history_path());
 
     let service = IpMonitorService::new(
         Box::new(resolver),
@@ -138,6 +260,11 @@ fn main() {
                 subscribers
             );
             std::process::exit(1);
+        }
+        Err(ServiceError::Resolve(ResolveError::AllProvidersFailed(msg))) => {
+            log::error!("All IP providers failed (temporary): {}", msg);
+            eprintln!("Temporary failure: all IP discovery providers failed: {}", msg);
+            std::process::exit(EX_TEMPFAIL);
         }
         Err(e) => {
             log::error!("Service error: {}", e);
