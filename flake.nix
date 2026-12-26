@@ -69,6 +69,12 @@
         ];
 
         shellHook = ''
+          if git rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -d .githooks ]; then
+            if [ "$(git config --local --get core.hooksPath 2>/dev/null || true)" != ".githooks" ]; then
+              git config --local core.hooksPath .githooks
+              echo "  git hooksPath set to .githooks"
+            fi
+          fi
           echo ""
           echo "  ddns-monitor dev shell"
           echo "  ─────────────────────────────────────────────"

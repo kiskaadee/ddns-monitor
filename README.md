@@ -94,11 +94,19 @@ Run once (or schedule via cron / systemd timer):
 Prerequisites: Nix with flakes enabled (or a local Rust toolchain).
 
 ```bash
-nix develop        # Enter dev shell (rust-overlay + nextest + audit)
+nix develop        # Enter dev shell (rust-overlay + nextest + audit; enables .githooks)
 cargo test         # Run unit and mockito integration tests
 nix flake check    # Run sandboxed cargo test using plain nixpkgs rustPlatform
 nix build          # Build release binary
 ```
+
+Non-NixOS contributors can enable the tracked pre-commit hook (`fmt`, `clippy`, `test`) once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+GitHub Actions CI (`.github/workflows/ci.yml`) runs those same three checks automatically on pushes to `main` and pull requests.
 
 ---
 
