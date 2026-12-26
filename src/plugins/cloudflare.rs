@@ -3,7 +3,7 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 use ureq::Agent;
 
-use crate::config::CredentialSource;
+use crate::config::{CredentialSource, DEFAULT_CREDENTIAL_TIMEOUT};
 use crate::domain::errors::UpdateError;
 use crate::domain::traits::DdnsUpdater;
 
@@ -25,8 +25,8 @@ struct CloudflareErrorEnvelope {
 #[derive(Debug, Deserialize)]
 struct CloudflareListEnvelope<T> {
     success: bool,
-    #[serde(default = "Vec::new")]
-    result: Vec<T>,
+    #[serde(default = "Option::default")]
+    result: Option<Vec<T>>,
     #[serde(default)]
     errors: Vec<CloudflareErrorItem>,
 }
@@ -65,7 +65,6 @@ pub struct CloudflareUpdater {
     zone: String,
     credential_source: CredentialSource,
     base_url: String,
-    timeout: Duration,
     agent: Agent,
 }
 
@@ -106,7 +105,6 @@ impl CloudflareUpdater {
             zone: trimmed_zone,
             credential_source,
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            timeout,
             agent,
         }
     }
@@ -233,13 +231,49 @@ impl CloudflareUpdater {
         Ok(())
     }
 
+    fn validate_api_id(&self, id: &str, kind: &str) -> Result<(), UpdateError> {
+        // Why: API-returned IDs are interpolated directly into request URL paths;
+        // rejecting path, query, fragment, whitespace, and control characters provides
+        // defense-in-depth against path traversal and URL injection.
+        if id.trim().is_empty()
+            || id.contains("..")
+            || id
+                .chars()
+                .any(|c| matches!(c, '/' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
+        {
+            return Err(UpdateError::ProviderRejected {
+                provider: self.name.clone(),
+                message: format!("Cloudflare returned invalid {} ID", kind),
+            });
+        }
+        Ok(())
+    }
+
+    fn map_ureq_error(&self, err: ureq::Error, operation: &str) -> UpdateError {
+        match err {
+            // Why: request-building and URI errors are deterministic configuration bugs
+            // that must exit 1 instead of retryable EX_TEMPFAIL (75).
+            ureq::Error::Http(_) | ureq::Error::BadUri(_) => UpdateError::ConfigurationError {
+                provider: self.name.clone(),
+                details: format!("{} failed: {}", operation, err),
+            },
+            other => UpdateError::NetworkError {
+                provider: self.name.clone(),
+                details: format!("{} failed: {}", operation, other),
+            },
+        }
+    }
+
     fn lookup(&self) -> Result<LookupResult, UpdateError> {
-        let token = self.credential_source.resolve(self.timeout).map_err(|e| {
-            UpdateError::ConfigurationError {
+        // Why: local subprocess credential resolution must not reuse the short HTTP
+        // request timeout configured for Cloudflare API calls.
+        let token = self
+            .credential_source
+            .resolve(DEFAULT_CREDENTIAL_TIMEOUT)
+            .map_err(|e| UpdateError::ConfigurationError {
                 provider: self.name.clone(),
                 details: e.to_string(),
-            }
-        })?;
+            })?;
 
         let auth_header = format!("Bearer {}", token);
 
@@ -251,25 +285,24 @@ impl CloudflareUpdater {
             .header("Authorization", &auth_header)
             .header("User-Agent", "ddns-monitor/0.1.0")
             .call()
-            .map_err(|e| UpdateError::NetworkError {
-                provider: self.name.clone(),
-                details: format!("Zone lookup failed: {}", e),
-            })?;
+            .map_err(|e| self.map_ureq_error(e, "Zone lookup"))?;
 
         let zones_env: CloudflareListEnvelope<CloudflareZone> =
             self.parse_list_response(zones_resp, "zone lookup")?;
+        let zones = zones_env.result.unwrap_or_default();
 
-        if zones_env.result.len() != 1 {
+        if zones.len() != 1 {
             return Err(UpdateError::ConfigurationError {
                 provider: self.name.clone(),
                 details: format!(
                     "Expected exactly 1 zone for '{}', found {}",
                     self.zone,
-                    zones_env.result.len()
+                    zones.len()
                 ),
             });
         }
-        let zone_id = zones_env.result[0].id.clone();
+        let zone_id = zones[0].id.clone();
+        self.validate_api_id(&zone_id, "zone")?;
 
         let records_url = format!("{}/zones/{}/dns_records", self.base_url, zone_id);
         let records_resp = self
@@ -280,27 +313,26 @@ impl CloudflareUpdater {
             .header("Authorization", &auth_header)
             .header("User-Agent", "ddns-monitor/0.1.0")
             .call()
-            .map_err(|e| UpdateError::NetworkError {
-                provider: self.name.clone(),
-                details: format!("DNS record lookup failed: {}", e),
-            })?;
+            .map_err(|e| self.map_ureq_error(e, "DNS record lookup"))?;
 
         let records_env: CloudflareListEnvelope<CloudflareDnsRecord> =
             self.parse_list_response(records_resp, "record lookup")?;
+        let records = records_env.result.unwrap_or_default();
 
-        if records_env.result.len() != 1 {
+        if records.len() != 1 {
             return Err(UpdateError::ConfigurationError {
                 provider: self.name.clone(),
                 details: format!(
                     "Expected exactly 1 A record for '{}' in zone '{}', found {}",
                     self.domain,
                     self.zone,
-                    records_env.result.len()
+                    records.len()
                 ),
             });
         }
 
-        let record = &records_env.result[0];
+        let record = &records[0];
+        self.validate_api_id(&record.id, "DNS record")?;
         Ok(LookupResult {
             token,
             zone_id,
@@ -371,10 +403,7 @@ impl DdnsUpdater for CloudflareUpdater {
             .header("Content-Type", "application/json")
             .header("User-Agent", "ddns-monitor/0.1.0")
             .send(payload.as_str())
-            .map_err(|e| UpdateError::NetworkError {
-                provider: self.name.clone(),
-                details: format!("PATCH request failed: {}", e),
-            })?;
+            .map_err(|e| self.map_ureq_error(e, "PATCH request"))?;
 
         self.parse_ack_response(patch_resp, "record patch")?;
 

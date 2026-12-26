@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::domain::errors::ConfigError;
 
 /// Default timeout for credential resolution commands when called standalone.
-const DEFAULT_CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum stdout size accepted from `credentials_command` (64 KiB).
 const MAX_CREDENTIAL_STDOUT_BYTES: usize = 64 * 1024;

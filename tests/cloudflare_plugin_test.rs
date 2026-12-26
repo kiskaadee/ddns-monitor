@@ -20,6 +20,10 @@ fn env_token(val: &str) -> CredentialSource {
     CredentialSource::Env(var)
 }
 
+fn cmd_token(val: &str) -> CredentialSource {
+    CredentialSource::Command(vec!["printf".into(), "%s".into(), val.into()])
+}
+
 #[test]
 fn test_cloudflare_updater_name_and_happy_path_patch() {
     let mut server = mockito::Server::new();
@@ -345,4 +349,238 @@ fn test_cloudflare_zone_and_record_cardinality_errors() {
         updater.check().unwrap_err(),
         UpdateError::ConfigurationError { .. }
     ));
+}
+
+#[test]
+fn test_cloudflare_null_result_preserves_errors_in_provider_rejected() {
+    // Zone lookup returning "result": null with errors[]
+    {
+        let mut server = mockito::Server::new();
+        let m_zone = server
+            .mock("GET", "/zones")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(
+                r#"{"success":false,"result":null,"errors":[{"code":7003,"message":"Could not route to zone"}]}"#,
+            )
+            .expect(1)
+            .create();
+        let updater = CloudflareUpdater::with_base_url(
+            "example.com",
+            "example.com",
+            cmd_token("tok"),
+            server.url(),
+            Duration::from_secs(2),
+        );
+        match updater.check().unwrap_err() {
+            UpdateError::ProviderRejected { message, .. } => {
+                assert!(
+                    message.contains("Could not route to zone") && message.contains("7003"),
+                    "expected error message and code 7003, got: {message}"
+                );
+            }
+            other => panic!("Expected ProviderRejected for null zone result, got: {other:?}"),
+        }
+        m_zone.assert();
+    }
+
+    // Record lookup returning "result": null with errors[]
+    {
+        let mut server = mockito::Server::new();
+        let m_zone = server
+            .mock("GET", "/zones")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(r#"{"success":true,"result":[{"id":"z1"}],"errors":[]}"#)
+            .expect(1)
+            .create();
+        let m_rec = server
+            .mock("GET", "/zones/z1/dns_records")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(
+                r#"{"success":false,"result":null,"errors":[{"code":81044,"message":"Record lookup failed"}]}"#,
+            )
+            .expect(1)
+            .create();
+        let updater = CloudflareUpdater::with_base_url(
+            "example.com",
+            "example.com",
+            cmd_token("tok"),
+            server.url(),
+            Duration::from_secs(2),
+        );
+        match updater.check().unwrap_err() {
+            UpdateError::ProviderRejected { message, .. } => {
+                assert!(
+                    message.contains("Record lookup failed") && message.contains("81044"),
+                    "expected error message and code 81044, got: {message}"
+                );
+            }
+            other => panic!("Expected ProviderRejected for null record result, got: {other:?}"),
+        }
+        m_zone.assert();
+        m_rec.assert();
+    }
+}
+
+#[test]
+fn test_cloudflare_rejects_unsafe_zone_and_record_ids_before_url_interpolation() {
+    // Why: IDs returned by the API are interpolated into subsequent request URL paths;
+    // validating them first provides defense-in-depth against path traversal, query,
+    // and fragment injection.
+    let unsafe_zone_ids = [
+        "",
+        "   ",
+        "z1/other",
+        "../zones",
+        "z1?foo=bar",
+        "z1#frag",
+        "z1 bad",
+        "z1\\bad",
+        "z1\nbad",
+    ];
+    for zone_id in unsafe_zone_ids {
+        let mut server = mockito::Server::new();
+        let body = serde_json::json!({
+            "success": true,
+            "result": [{ "id": zone_id }],
+            "errors": []
+        })
+        .to_string();
+        let m_zones = server
+            .mock("GET", "/zones")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(body)
+            .expect(1)
+            .create();
+        let m_other = server
+            .mock("GET", mockito::Matcher::Regex(r"^/zones/.+".to_string()))
+            .expect(0)
+            .create();
+
+        let updater = CloudflareUpdater::with_base_url(
+            "example.com",
+            "example.com",
+            cmd_token("tok"),
+            server.url(),
+            Duration::from_secs(2),
+        );
+        let res = updater.check();
+        assert!(
+            matches!(res, Err(UpdateError::ProviderRejected { .. })),
+            "zone_id {zone_id:?} expected ProviderRejected, got: {res:?}"
+        );
+        m_zones.assert();
+        m_other.assert();
+    }
+
+    let unsafe_record_ids = [
+        "", "   ", "r1/extra", "../rec", "r1?x=1", "r1#h", "r1 x", "r1\\x",
+    ];
+    for record_id in unsafe_record_ids {
+        let mut server = mockito::Server::new();
+        let m_zones = server
+            .mock("GET", "/zones")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(r#"{"success":true,"result":[{"id":"z1"}],"errors":[]}"#)
+            .expect(1)
+            .create();
+        let rec_body = serde_json::json!({
+            "success": true,
+            "result": [{ "id": record_id, "content": "198.51.100.1" }],
+            "errors": []
+        })
+        .to_string();
+        let m_recs = server
+            .mock("GET", "/zones/z1/dns_records")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(rec_body)
+            .expect(1)
+            .create();
+        let m_patch = server
+            .mock(
+                "PATCH",
+                mockito::Matcher::Regex(r"^/zones/z1/dns_records.*".to_string()),
+            )
+            .expect(0)
+            .create();
+
+        let updater = CloudflareUpdater::with_base_url(
+            "example.com",
+            "example.com",
+            cmd_token("tok"),
+            server.url(),
+            Duration::from_secs(2),
+        );
+        let res = updater.update(Ipv4Addr::new(198, 51, 100, 9));
+        assert!(
+            matches!(res, Err(UpdateError::ProviderRejected { .. })),
+            "record_id {record_id:?} expected ProviderRejected, got: {res:?}"
+        );
+        m_zones.assert();
+        m_recs.assert();
+        m_patch.assert();
+    }
+}
+
+#[test]
+fn test_cloudflare_non_transport_ureq_error_maps_to_configuration_error() {
+    // Why: invalid URI / request-building errors are non-retryable configuration bugs
+    // (exit 1), not transient network failures (exit 75).
+    let updater = CloudflareUpdater::with_base_url(
+        "example.com",
+        "example.com",
+        cmd_token("tok"),
+        "http://[::1",
+        Duration::from_secs(2),
+    );
+    let err = updater.check().unwrap_err();
+    assert!(
+        matches!(err, UpdateError::ConfigurationError { .. }),
+        "expected ConfigurationError for malformed base URL, got: {err:?}"
+    );
+}
+
+#[test]
+fn test_cloudflare_decoupled_credential_command_timeout() {
+    // Why: the HTTP timeout (200ms) is intentionally shorter than the command sleep
+    // (0.5s) to prove credential commands use DEFAULT_CREDENTIAL_TIMEOUT (15s).
+    let mut server = mockito::Server::new();
+    let m_zone = server
+        .mock("GET", "/zones")
+        .match_query(mockito::Matcher::Any)
+        .match_header("authorization", "Bearer decoupled-tok")
+        .with_status(200)
+        .with_body(r#"{"success":true,"result":[{"id":"z1"}],"errors":[]}"#)
+        .expect(1)
+        .create();
+    let m_rec = server
+        .mock("GET", "/zones/z1/dns_records")
+        .match_query(mockito::Matcher::Any)
+        .match_header("authorization", "Bearer decoupled-tok")
+        .with_status(200)
+        .with_body(r#"{"success":true,"result":[{"id":"r1","content":"1.2.3.4"}],"errors":[]}"#)
+        .expect(1)
+        .create();
+
+    let updater = CloudflareUpdater::with_base_url(
+        "example.com",
+        "example.com",
+        CredentialSource::Command(vec![
+            "sh".into(),
+            "-c".into(),
+            "sleep 0.5 && printf 'decoupled-tok'".into(),
+        ]),
+        server.url(),
+        Duration::from_millis(200),
+    );
+    updater
+        .check()
+        .expect("decoupled credential command timeout should succeed");
+    m_zone.assert();
+    m_rec.assert();
 }
