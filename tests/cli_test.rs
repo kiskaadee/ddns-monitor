@@ -7,7 +7,43 @@ use ddns_monitor::plugins::dynu::DynuUpdater;
 use ddns_monitor::service::{IpMonitorService, RunOutcome};
 use std::fs;
 use std::net::Ipv4Addr;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static TEMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ddns_cli_test_{label}_{}_{id}_{nanos}",
+            std::process::id()
+        ));
+        // Why: construct guard before create_dir_all so cleanup still runs on panic or error.
+        let guard = Self { path };
+        fs::create_dir_all(&guard.path).expect("create temp test dir");
+        guard
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 #[test]
 fn test_end_to_end_wireup() {
@@ -211,4 +247,91 @@ credentials_env = "MISSING_CHECK_TOKEN_XYZ"
     );
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_cli_check_empty_subscribers_reports_explicit_message() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("check_empty_subscribers");
+    let cfg_path = temp_dir.path().join("config.toml");
+
+    // Why: keep `subscribers = []` before `[ip_providers]` so TOML binds it to the root table.
+    fs::write(
+        &cfg_path,
+        r#"
+subscribers = []
+
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 1
+"#,
+    )
+    .expect("write empty-subscriber config");
+
+    let output = std::process::Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("run --check with empty subscribers");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("All 0 subscriber check(s) passed"),
+        "expected explicit empty-subscriber message instead of misleading summary, got:\n{stderr}"
+    );
+    assert!(
+        stderr.to_lowercase().contains("no subscribers"),
+        "expected stderr to mention 'no subscribers', got:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_check_dynu_logs_skipped_not_succeeded() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("check_dynu_skipped");
+    let cfg_path = temp_dir.path().join("config.toml");
+
+    fs::write(
+        &cfg_path,
+        r#"
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 1
+
+[[subscribers]]
+provider = "dynu"
+domain = "home.example.org"
+credentials_env = "DYNU_CHECK_TEST_TOKEN"
+"#,
+    )
+    .expect("write dynu subscriber config");
+
+    // Why: pass the test secret via child `.env(...)` instead of mutating process-wide env.
+    let output = std::process::Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DYNU_CHECK_TEST_TOKEN", "dummy-never-print")
+        .output()
+        .expect("run --check with dynu subscriber");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("dummy-never-print"),
+        "stderr leaked credential value:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("Check succeeded"),
+        "dynu has no remote check and must not log 'Check succeeded', got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("All 1 subscriber check(s) passed"),
+        "dynu check must not report misleading passed summary, got:\n{stderr}"
+    );
+    let lower = stderr.to_lowercase();
+    assert!(
+        lower.contains("skipped") && lower.contains("no remote check"),
+        "expected stderr to contain 'skipped' and 'no remote check', got:\n{stderr}"
+    );
 }

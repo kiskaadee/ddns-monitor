@@ -22,6 +22,11 @@ pub trait DdnsUpdater: Send + Sync {
     fn check(&self) -> Result<(), UpdateError> {
         Ok(())
     }
+
+    /// Returns `true` if this updater performs remote verification in `check()`.
+    fn supports_check(&self) -> bool {
+        false
+    }
 }
 
 /// Contract for persisting and loading the monitor state across runs.

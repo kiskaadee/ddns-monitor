@@ -384,6 +384,10 @@ impl DdnsUpdater for CloudflareUpdater {
         &self.name
     }
 
+    fn supports_check(&self) -> bool {
+        true
+    }
+
     fn check(&self) -> Result<(), UpdateError> {
         log::info!(
             "Checking Cloudflare A record '{}' in zone '{}'",
