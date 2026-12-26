@@ -1,8 +1,58 @@
 use ddns_monitor::config::{AppConfig, CredentialSource, SubscriberConfig, resolve_data_file};
 use ddns_monitor::domain::errors::ConfigError;
 use std::fs;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+static TEMP_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct EnvVarGuard {
+    name: String,
+}
+
+impl EnvVarGuard {
+    fn set(name: String, value: &str) -> Self {
+        unsafe {
+            std::env::set_var(&name, value);
+        }
+        Self { name }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var(&self.name);
+        }
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn write(label: &str, contents: &str) -> Self {
+        let id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ddns_monitor_test_{label}_{}_{id}.txt",
+            std::process::id()
+        ));
+        fs::write(&path, contents).expect("write temp credential file");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 #[test]
 fn test_parse_valid_toml_config() {
@@ -125,6 +175,170 @@ fn test_resolve_credential_from_command_nonzero_and_timeout() {
     let slow_src = CredentialSource::Command(vec!["sleep".to_string(), "5".to_string()]);
     let err = slow_src.resolve(Duration::from_millis(100)).unwrap_err();
     assert!(err.to_string().contains("timed out"));
+}
+
+#[test]
+fn test_resolve_credential_from_command_rejects_oversized_stdout() {
+    // Why: stdout exceeding 64 KiB must be rejected without echoing any part of the
+    // secret payload or buffering unbounded output in memory.
+    let chunk = "A".repeat(1000);
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "printf 'secret-canary-'; i=0; while [ \"$i\" -lt 70 ]; do printf '%s' \"$1\"; i=$((i + 1)); done"
+            .to_string(),
+        "sh".to_string(),
+        chunk,
+    ]);
+
+    match src.resolve(Duration::from_secs(2)) {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(
+                !msg.contains("secret-canary-"),
+                "error leaked canary: {msg}"
+            );
+            assert!(!msg.contains("AAAA"), "error leaked stdout payload: {msg}");
+            let lower = msg.to_lowercase();
+            assert!(
+                lower.contains("limit") || lower.contains("exceed") || lower.contains("too large"),
+                "expected size-limit message, got: {msg}"
+            );
+        }
+        Ok(val) => panic!(
+            "Expected Validation error for oversized stdout, got Ok (len={})",
+            val.len()
+        ),
+        other => panic!("Expected Validation error for oversized stdout, got: {other:?}"),
+    }
+}
+
+#[test]
+fn test_resolve_credential_from_command_timeout_with_grandchild_holding_stdout() {
+    // Why: killing only the direct child leaves the background `sleep 5` grandchild
+    // holding fd 1 open, so a blocking `reader.join()` after `child.kill()` hangs for
+    // the full 5s instead of returning promptly on timeout.
+    let src = CredentialSource::Command(vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "sleep 5 & sleep 5".to_string(),
+    ]);
+
+    let start = Instant::now();
+    let res = src.resolve(Duration::from_millis(150));
+    let elapsed = start.elapsed();
+
+    match res {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(msg.contains("timed out"), "unexpected error message: {msg}");
+        }
+        other => panic!("Expected timeout Validation error, got: {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "timeout waited {elapsed:?} for grandchild holding stdout"
+    );
+}
+
+#[test]
+fn test_resolve_credential_from_env_rejects_control_chars_without_leak() {
+    // Why: leading/trailing whitespace and a single trailing newline are accepted
+    // (covered by existing tests), whereas embedded newlines, CR, or control chars
+    // risk header injection / malformed secrets and must fail without leaking values.
+    let pid = std::process::id();
+    let cases = [
+        ("newline", "secret-canary-env-nl-1\nsecret-canary-env-nl-2"),
+        ("cr", "secret-canary-env-cr-1\rsecret-canary-env-cr-2"),
+        (
+            "bel",
+            "secret-canary-env-bel-1\u{0007}secret-canary-env-bel-2",
+        ),
+    ];
+
+    for (label, value) in cases {
+        let var_name = format!("DDNS_TEST_CTRL_ENV_{label}_{pid}");
+        let _guard = EnvVarGuard::set(var_name.clone(), value);
+        let src = CredentialSource::Env(var_name);
+
+        match src.resolve(Duration::from_secs(2)) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    !msg.contains("secret-canary"),
+                    "env {label} error leaked secret: {msg}"
+                );
+            }
+            Ok(val) => panic!(
+                "Expected Validation error for env {label}, got Ok (len={})",
+                val.len()
+            ),
+            other => panic!("Expected Validation error for env {label}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_resolve_credential_from_file_rejects_control_chars_without_leak() {
+    // Why: embedded CR/LF or control characters in secret files must be rejected
+    // without echoing file contents, while surrounding whitespace remains valid.
+    let cases = [
+        (
+            "newline",
+            "secret-canary-file-nl-1\nsecret-canary-file-nl-2\n",
+        ),
+        ("cr", "secret-canary-file-cr-1\rsecret-canary-file-cr-2\n"),
+        (
+            "bel",
+            "secret-canary-file-bel-1\u{0007}secret-canary-file-bel-2\n",
+        ),
+    ];
+
+    for (label, contents) in cases {
+        let guard = TempFileGuard::write(&format!("ctrl_file_{label}"), contents);
+        let src = CredentialSource::File(guard.path().to_path_buf());
+
+        match src.resolve(Duration::from_secs(2)) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    !msg.contains("secret-canary"),
+                    "file {label} error leaked secret: {msg}"
+                );
+            }
+            Ok(val) => panic!(
+                "Expected Validation error for file {label}, got Ok (len={})",
+                val.len()
+            ),
+            other => panic!("Expected Validation error for file {label}, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_resolve_credential_from_command_rejects_control_chars_without_leak() {
+    // Why: embedded CR/LF or control characters in command stdout must be rejected
+    // without echoing stdout contents, while surrounding whitespace remains valid.
+    let cases = [
+        ("newline", "printf 'secret-canary-1\\nsecret-canary-2\\n'"),
+        ("cr", "printf 'secret-canary-1\\rsecret-canary-2\\n'"),
+        ("bel", "printf 'secret-canary-1\\007secret-canary-2\\n'"),
+    ];
+
+    for (label, script) in cases {
+        let src =
+            CredentialSource::Command(vec!["sh".to_string(), "-c".to_string(), script.to_string()]);
+
+        match src.resolve(Duration::from_secs(2)) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    !msg.contains("secret-canary"),
+                    "command {label} error leaked secret: {msg}"
+                );
+            }
+            Ok(val) => panic!(
+                "Expected Validation error for command {label}, got Ok (len={})",
+                val.len()
+            ),
+            other => panic!("Expected Validation error for command {label}, got: {other:?}"),
+        }
+    }
 }
 
 #[test]

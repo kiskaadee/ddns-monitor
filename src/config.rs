@@ -11,6 +11,30 @@ use crate::domain::errors::ConfigError;
 /// Default timeout for credential resolution commands when called standalone.
 const DEFAULT_CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Maximum stdout size accepted from `credentials_command` (64 KiB).
+const MAX_CREDENTIAL_STDOUT_BYTES: usize = 64 * 1024;
+
+/// Validates a resolved credential string without leaking its contents in errors.
+fn validate_credential(raw: &str, context: &str, reject_null: bool) -> Result<String, ConfigError> {
+    // Why: trim surrounding whitespace first so trailing newlines from secret files
+    // and commands stay valid while embedded control characters / multiline output
+    // are rejected.
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (reject_null && trimmed == "null") {
+        return Err(ConfigError::Validation(if reject_null {
+            format!("{context} returned an empty or null value")
+        } else {
+            format!("{context} is empty")
+        }));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ConfigError::Validation(format!(
+            "{context} contains invalid control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Source from which a subscriber credential is lazily resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialSource {
@@ -24,8 +48,10 @@ pub enum CredentialSource {
 
 impl CredentialSource {
     /// Resolves the credential value, trimming surrounding whitespace and
-    /// rejecting empty strings. For `Command`, enforces `timeout`, inherits
-    /// `stderr`, rejects literal `"null"`, and never includes stdout in errors.
+    /// rejecting empty strings and embedded control characters (including newlines
+    /// and carriage returns). For `Command`, enforces `timeout`, bounds stdout to
+    /// 64 KiB, inherits `stderr`, rejects literal `"null"`, and never includes
+    /// secret or stdout bytes in errors.
     pub fn resolve(&self, timeout: Duration) -> Result<String, ConfigError> {
         match self {
             CredentialSource::Env(var) => {
@@ -33,28 +59,18 @@ impl CredentialSource {
                     var: var.clone(),
                     source,
                 })?;
-                let trimmed = val.trim().to_string();
-                if trimmed.is_empty() {
-                    return Err(ConfigError::Validation(format!(
-                        "Environment variable '{}' is empty",
-                        var
-                    )));
-                }
-                Ok(trimmed)
+                validate_credential(&val, &format!("Environment variable '{var}'"), false)
             }
             CredentialSource::File(path) => {
                 let content = fs::read_to_string(path).map_err(|source| ConfigError::Io {
                     path: path.to_string_lossy().to_string(),
                     source,
                 })?;
-                let trimmed = content.trim().to_string();
-                if trimmed.is_empty() {
-                    return Err(ConfigError::Validation(format!(
-                        "Credential file '{}' is empty",
-                        path.display()
-                    )));
-                }
-                Ok(trimmed)
+                validate_credential(
+                    &content,
+                    &format!("Credential file '{}'", path.display()),
+                    false,
+                )
             }
             CredentialSource::Command(argv) => {
                 if argv.is_empty() || argv[0].trim().is_empty() {
@@ -74,7 +90,7 @@ impl CredentialSource {
                         source,
                     })?;
 
-                let mut stdout_pipe = child.stdout.take().ok_or_else(|| {
+                let stdout_pipe = child.stdout.take().ok_or_else(|| {
                     ConfigError::Validation(format!(
                         "Failed to capture stdout for credential command '{}'",
                         program
@@ -83,7 +99,9 @@ impl CredentialSource {
 
                 let reader = thread::spawn(move || {
                     let mut buf = Vec::new();
-                    let res = stdout_pipe.read_to_end(&mut buf);
+                    let res = stdout_pipe
+                        .take((MAX_CREDENTIAL_STDOUT_BYTES + 1) as u64)
+                        .read_to_end(&mut buf);
                     (buf, res)
                 });
 
@@ -96,7 +114,10 @@ impl CredentialSource {
                             if start.elapsed() >= timeout {
                                 let _ = child.kill();
                                 let _ = child.wait();
-                                let _ = reader.join();
+                                // Why: a grandchild process may still inherit fd 1 after the
+                                // parent is killed, so joining the reader thread would block
+                                // indefinitely past the timeout.
+                                drop(reader);
                                 return Err(ConfigError::Validation(format!(
                                     "Credential command '{}' timed out after {:?}",
                                     program, timeout
@@ -107,7 +128,10 @@ impl CredentialSource {
                         Err(source) => {
                             let _ = child.kill();
                             let _ = child.wait();
-                            let _ = reader.join();
+                            // Why: a grandchild process may still inherit fd 1 after the
+                            // parent is killed, so joining the reader thread would block
+                            // indefinitely during error cleanup.
+                            drop(reader);
                             return Err(ConfigError::Io {
                                 path: program.clone(),
                                 source,
@@ -130,6 +154,17 @@ impl CredentialSource {
                     });
                 }
 
+                // Why: once the reader thread hits MAX + 1 bytes and drops the pipe read
+                // end, a noisy child may exit with SIGPIPE (EPIPE), so checking the byte
+                // limit first reports the clear size-limit error instead of a confusing
+                // non-zero exit status.
+                if raw_bytes.len() > MAX_CREDENTIAL_STDOUT_BYTES {
+                    return Err(ConfigError::Validation(format!(
+                        "Credential command '{}' stdout exceeded the {} byte limit",
+                        program, MAX_CREDENTIAL_STDOUT_BYTES
+                    )));
+                }
+
                 if !status.success() {
                     return Err(ConfigError::Validation(format!(
                         "Credential command '{}' exited with status {}",
@@ -144,15 +179,7 @@ impl CredentialSource {
                     ))
                 })?;
 
-                let trimmed = raw.trim().to_string();
-                if trimmed.is_empty() || trimmed == "null" {
-                    return Err(ConfigError::Validation(format!(
-                        "Credential command '{}' returned an empty or null value",
-                        program
-                    )));
-                }
-
-                Ok(trimmed)
+                validate_credential(&raw, &format!("Credential command '{program}'"), true)
             }
         }
     }
