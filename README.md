@@ -84,6 +84,8 @@ Run once (or schedule via cron / systemd timer):
 */30 * * * * /usr/local/bin/ddns-monitor --config ~/.config/ddns-monitor/config.toml
 ```
 
+For systemd, see [contrib/systemd/](contrib/systemd/) for ready-to-copy generic `.service` and `.timer` units mirroring the NixOS hardened defaults, with guides for both system-wide (`/etc/systemd/system/`) and user-level (`~/.config/systemd/user/` with `loginctl enable-linger`) installs.
+
 ### Runtime Files & Exit Codes
 
 - **State & history precedence**: explicit `state_path`/`history_path` → `STATE_DIRECTORY` → `$XDG_STATE_HOME/ddns-monitor/` → `$HOME/.local/state/ddns-monitor/` → `/var/lib/ddns-monitor/` (relative `XDG_STATE_HOME` values and blank explicit overrides are ignored).
@@ -123,6 +125,7 @@ Live Class A provider contract tests live under `tests/contracts/` (run via `pyt
 - [ROADMAP.md](ROADMAP.md) — Active milestone, upcoming work, and completed delivery log.
 - [docs/adr/](docs/adr/) — Architectural decision records (`ADR-0001`–`ADR-0004`).
 - [docs/contracts/](docs/contracts/) — Verified Class A contract specifications (Dynu, DuckDNS, No-IP).
+- [contrib/systemd/](contrib/systemd/) — Generic non-NixOS systemd service/timer examples and installation guide.
 
 ---
 
