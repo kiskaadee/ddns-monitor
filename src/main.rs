@@ -1,7 +1,9 @@
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use ddns_monitor::config::AppConfig;
+use ddns_monitor::config::{AppConfig, DEFAULT_HOOK_TIMEOUT};
 use ddns_monitor::domain::errors::{ResolveError, UpdateError};
 use ddns_monitor::domain::traits::DdnsUpdater;
 use ddns_monitor::infra::history_store::JsonlHistoryRepository;
@@ -111,6 +113,75 @@ fn is_allowed_cf_base_url(url: &str) -> bool {
         }
     }
     false
+}
+
+/// Executes the configured `on_update_command` hook directly (no shell) with a bounded timeout.
+///
+/// Hook failures are logged as errors and never panic, revert state, or alter the CLI exit code.
+fn run_on_update_command(
+    argv: &[String],
+    ip: Ipv4Addr,
+    subscriber_count: usize,
+    timeout: Duration,
+) {
+    let Some((program, args)) = argv.split_first() else {
+        log::error!("on_update_command is empty; skipping hook execution");
+        return;
+    };
+
+    let mut child = match Command::new(program)
+        .args(args)
+        .env("DDNS_NEW_IP", ip.to_string())
+        .env("DDNS_SUBSCRIBER_COUNT", subscriber_count.to_string())
+        .stdin(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            log::error!("on_update_command failed to spawn '{}': {}", program, e);
+            return;
+        }
+    };
+
+    // Why: poll with try_wait so a hung post-update hook cannot block systemd timers indefinitely.
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    log::error!(
+                        "on_update_command '{}' exited with non-zero status: {}",
+                        program,
+                        status
+                    );
+                }
+                return;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    log::error!(
+                        "on_update_command '{}' timed out after {:?}",
+                        program,
+                        timeout
+                    );
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                log::error!(
+                    "on_update_command '{}' failed while waiting: {}",
+                    program,
+                    e
+                );
+                return;
+            }
+        }
+    }
 }
 
 fn main() {
@@ -305,6 +376,9 @@ fn main() {
                 subscribers.len(),
                 ip
             );
+            if let Some(ref argv) = config.on_update_command {
+                run_on_update_command(argv, ip, subscribers.len(), DEFAULT_HOOK_TIMEOUT);
+            }
             std::process::exit(0);
         }
         Ok(RunOutcome::PartialFailure { ip, subscribers }) => {

@@ -846,3 +846,449 @@ fn test_cli_missing_config_file_exits_1() {
         "expected 'Configuration error' in stderr, got:\n{stderr}"
     );
 }
+
+fn setup_cf_update_mocks(
+    server: &mut mockito::Server,
+    zone: &str,
+    domain: &str,
+    old_ip: &str,
+) -> (mockito::Mock, mockito::Mock, mockito::Mock) {
+    let m_zone = mock_cf_zone(server, zone, "z1");
+    let m_rec = server
+        .mock("GET", "/zones/z1/dns_records")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("type".into(), "A".into()),
+            mockito::Matcher::UrlEncoded("name".into(), domain.into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(format!(
+            r#"{{"success":true,"result":[{{"id":"r1","content":"{old_ip}"}}],"errors":[]}}"#
+        ))
+        .create();
+    let m_patch = server
+        .mock("PATCH", "/zones/z1/dns_records/r1")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"success":true,"errors":[]}"#)
+        .create();
+    (m_zone, m_rec, m_patch)
+}
+
+#[test]
+fn test_cli_on_update_command_runs_on_updated_with_env_vars() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("hook_runs_updated");
+    let state_path = temp_dir.path().join("state.json");
+    let history_path = temp_dir.path().join("history.jsonl");
+    let out_path = temp_dir.path().join("hook_out.txt");
+
+    let mut ip_server = mockito::Server::new();
+    let m_ip = ip_server
+        .mock("GET", "/ip")
+        .with_status(200)
+        .with_body("203.0.113.10\n")
+        .create();
+
+    let mut cf_server = mockito::Server::new();
+    let (m_zone, m_rec, m_patch) = setup_cf_update_mocks(
+        &mut cf_server,
+        "example.com",
+        "home.example.com",
+        "198.51.100.1",
+    );
+
+    // Why: keep top-level keys (on_update_command, state_path, history_path) before
+    // [ip_providers] so TOML attaches them to AppConfig.
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
+            r#"
+state_path = "{}"
+history_path = "{}"
+on_update_command = ["sh", "-c", 'printf "%s\n%s\n" "$DDNS_NEW_IP" "$DDNS_SUBSCRIBER_COUNT" > "{}"']
+
+[ip_providers]
+urls = ["{}/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "home.example.com"
+zone = "example.com"
+credentials_env = "CF_HOOK_OK_TOKEN"
+"#,
+            state_path.display(),
+            history_path.display(),
+            out_path.display(),
+            ip_server.url()
+        ),
+    );
+
+    let output = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_HOOK_OK_TOKEN", "secret-hook-ok")
+        .output()
+        .expect("run ddns-monitor with on_update_command");
+
+    m_ip.assert();
+    m_zone.assert();
+    m_rec.assert();
+    m_patch.assert();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let state_content = fs::read_to_string(&state_path).expect("read state.json");
+    assert!(
+        state_content.contains("203.0.113.10"),
+        "state.json missing updated IP:\n{state_content}"
+    );
+
+    assert!(
+        out_path.exists(),
+        "expected on_update_command to create {}\nstderr:\n{stderr}",
+        out_path.display()
+    );
+    let hook_out = fs::read_to_string(&out_path).expect("read hook output");
+    assert_eq!(hook_out, "203.0.113.10\n1\n");
+}
+
+#[test]
+fn test_cli_on_update_command_skipped_on_no_change() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("hook_skipped_no_change");
+    let state_path = temp_dir.path().join("state.json");
+    let history_path = temp_dir.path().join("history.jsonl");
+    let marker_path = temp_dir.path().join("hook_marker");
+
+    fs::write(
+        &state_path,
+        r#"{"last_ip":"203.0.113.10","last_provider_index":0}"#,
+    )
+    .expect("seed state.json");
+
+    let mut ip_server = mockito::Server::new();
+    let m_ip = ip_server
+        .mock("GET", "/ip")
+        .with_status(200)
+        .with_body("203.0.113.10\n")
+        .create();
+
+    let mut cf_server = mockito::Server::new();
+    let m_cf_none = cf_server
+        .mock("GET", mockito::Matcher::Any)
+        .expect(0)
+        .create();
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
+            r#"
+state_path = "{}"
+history_path = "{}"
+on_update_command = ["sh", "-c", 'touch "{}"']
+
+[ip_providers]
+urls = ["{}/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "home.example.com"
+zone = "example.com"
+credentials_env = "CF_HOOK_NOCHANGE_TOKEN"
+"#,
+            state_path.display(),
+            history_path.display(),
+            marker_path.display(),
+            ip_server.url()
+        ),
+    );
+
+    let output = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_HOOK_NOCHANGE_TOKEN", "secret-hook-nochange")
+        .output()
+        .expect("run ddns-monitor on NoChange");
+
+    m_ip.assert();
+    m_cf_none.assert();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !marker_path.exists(),
+        "on_update_command must not run on NoChange"
+    );
+}
+
+#[test]
+fn test_cli_on_update_command_skipped_on_update_failure() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("hook_skipped_update_fail");
+    let state_path = temp_dir.path().join("state.json");
+    let history_path = temp_dir.path().join("history.jsonl");
+    let marker_path = temp_dir.path().join("hook_marker");
+
+    let mut ip_server = mockito::Server::new();
+    let m_ip = ip_server
+        .mock("GET", "/ip")
+        .with_status(200)
+        .with_body("203.0.113.10\n")
+        .create();
+
+    let mut cf_server = mockito::Server::new();
+    let m_zone = cf_server
+        .mock("GET", "/zones")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "name".into(),
+            "example.com".into(),
+        ))
+        .with_status(500)
+        .create();
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
+            r#"
+state_path = "{}"
+history_path = "{}"
+on_update_command = ["sh", "-c", 'touch "{}"']
+
+[ip_providers]
+urls = ["{}/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "home.example.com"
+zone = "example.com"
+credentials_env = "CF_HOOK_FAIL_TOKEN"
+"#,
+            state_path.display(),
+            history_path.display(),
+            marker_path.display(),
+            ip_server.url()
+        ),
+    );
+
+    let output = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_HOOK_FAIL_TOKEN", "secret-hook-fail")
+        .output()
+        .expect("run ddns-monitor on update failure");
+
+    m_ip.assert();
+    m_zone.assert();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        !marker_path.exists(),
+        "on_update_command must not run when update fails"
+    );
+}
+
+#[test]
+fn test_cli_on_update_command_skipped_on_check_mode() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("hook_skipped_check");
+    let marker_path = temp_dir.path().join("hook_marker");
+
+    let mut cf_server = mockito::Server::new();
+    let m_zone = mock_cf_zone(&mut cf_server, "example.com", "zone-1");
+    let m_rec = mock_cf_record(&mut cf_server, "zone-1", "home.example.com", "203.0.113.10");
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
+            r#"
+on_update_command = ["sh", "-c", 'touch "{}"']
+
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "home.example.com"
+zone = "example.com"
+credentials_env = "CF_HOOK_CHECK_TOKEN"
+"#,
+            marker_path.display()
+        ),
+    );
+
+    let output = Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_HOOK_CHECK_TOKEN", "secret-hook-check")
+        .output()
+        .expect("run ddns-monitor --check with on_update_command");
+
+    m_zone.assert();
+    m_rec.assert();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !marker_path.exists(),
+        "on_update_command must not run in --check mode"
+    );
+}
+
+#[test]
+fn test_cli_on_update_command_nonzero_exit_preserves_exit_0_and_state() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("hook_nonzero_exit");
+    let state_path = temp_dir.path().join("state.json");
+    let history_path = temp_dir.path().join("history.jsonl");
+
+    let mut ip_server = mockito::Server::new();
+    let m_ip = ip_server
+        .mock("GET", "/ip")
+        .with_status(200)
+        .with_body("203.0.113.10\n")
+        .create();
+
+    let mut cf_server = mockito::Server::new();
+    let (m_zone, m_rec, m_patch) = setup_cf_update_mocks(
+        &mut cf_server,
+        "example.com",
+        "home.example.com",
+        "198.51.100.1",
+    );
+
+    // Why: a failing post-update hook must never roll back state or turn an already
+    // committed DNS update into a non-zero exit that triggers systemd retries.
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
+            r#"
+state_path = "{}"
+history_path = "{}"
+on_update_command = ["sh", "-c", "printf 'hook-canary' >&2; exit 7"]
+
+[ip_providers]
+urls = ["{}/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "home.example.com"
+zone = "example.com"
+credentials_env = "CF_HOOK_NZ_TOKEN"
+"#,
+            state_path.display(),
+            history_path.display(),
+            ip_server.url()
+        ),
+    );
+
+    let output = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_HOOK_NZ_TOKEN", "secret-hook-nz")
+        .output()
+        .expect("run ddns-monitor with failing hook");
+
+    m_ip.assert();
+    m_zone.assert();
+    m_rec.assert();
+    m_patch.assert();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let state_content = fs::read_to_string(&state_path).expect("read state.json");
+    assert!(
+        state_content.contains("203.0.113.10"),
+        "state.json missing updated IP:\n{state_content}"
+    );
+    assert!(
+        stderr.contains("on_update_command"),
+        "expected stderr to log error mentioning on_update_command, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_on_update_command_missing_binary_preserves_exit_0_and_state() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("hook_missing_binary");
+    let state_path = temp_dir.path().join("state.json");
+    let history_path = temp_dir.path().join("history.jsonl");
+
+    let mut ip_server = mockito::Server::new();
+    let m_ip = ip_server
+        .mock("GET", "/ip")
+        .with_status(200)
+        .with_body("203.0.113.10\n")
+        .create();
+
+    let mut cf_server = mockito::Server::new();
+    let (m_zone, m_rec, m_patch) = setup_cf_update_mocks(
+        &mut cf_server,
+        "example.com",
+        "home.example.com",
+        "198.51.100.1",
+    );
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
+            r#"
+state_path = "{}"
+history_path = "{}"
+on_update_command = ["/nonexistent/ddns-hook-xyz"]
+
+[ip_providers]
+urls = ["{}/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "home.example.com"
+zone = "example.com"
+credentials_env = "CF_HOOK_MISSING_TOKEN"
+"#,
+            state_path.display(),
+            history_path.display(),
+            ip_server.url()
+        ),
+    );
+
+    let output = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_HOOK_MISSING_TOKEN", "secret-hook-missing")
+        .output()
+        .expect("run ddns-monitor with missing hook binary");
+
+    m_ip.assert();
+    m_zone.assert();
+    m_rec.assert();
+    m_patch.assert();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let state_content = fs::read_to_string(&state_path).expect("read state.json");
+    assert!(
+        state_content.contains("203.0.113.10"),
+        "state.json missing updated IP:\n{state_content}"
+    );
+    assert!(
+        stderr.contains("on_update_command"),
+        "expected stderr to log error mentioning on_update_command, got:\n{stderr}"
+    );
+}
