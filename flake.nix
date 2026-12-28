@@ -156,6 +156,10 @@
                   services.ddns-monitor = {
                     enable = true;
                     package = self.packages.${system}.ddns-monitor;
+                    onUpdateCommand = [
+                      "/run/current-system/sw/bin/notify-send"
+                      "DDNS Updated"
+                    ];
                     subscribers = [
                       {
                         provider = "cloudflare";
@@ -243,6 +247,10 @@
                         "https://icanhazip.com",
                     ],
                 },
+                "on_update_command": [
+                    "/run/current-system/sw/bin/notify-send",
+                    "DDNS Updated",
+                ],
                 "subscribers": [
                     {
                         "provider": "cloudflare",
@@ -276,6 +284,12 @@
 
             assert set(data.keys()) == set(expected.keys()), f"top-level keys mismatch: {data.keys()}"
             assert data["ip_providers"] == expected["ip_providers"], f"ip_providers mismatch: {data['ip_providers']!r}"
+            assert data["on_update_command"] == expected["on_update_command"], (
+                f"on_update_command mismatch: {data['on_update_command']!r}"
+            )
+            assert all(type(elem) is str for elem in data["on_update_command"]), (
+                f"on_update_command has non-str element: {data['on_update_command']!r}"
+            )
             assert len(data["subscribers"]) == len(expected["subscribers"]), (
                 f"subscriber count mismatch: {len(data['subscribers'])}"
             )

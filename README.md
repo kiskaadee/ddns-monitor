@@ -37,6 +37,9 @@ cargo build --release
 Create `~/.config/ddns-monitor/config.toml`:
 
 ```toml
+# Optional post-update hook (direct argv, no shell). Runs only on successful IP rotation.
+on_update_command = ["/usr/bin/notify-send", "DDNS Updated"]
+
 [ip_providers]
 urls = [
     "https://api.ipify.org",
@@ -66,6 +69,8 @@ credentials_file = "/etc/ddns-monitor/dynu.secret"
 ```
 
 > **Never store plaintext credentials in `config.toml`.** Use `credentials_command`, `credentials_file`, or `credentials_env`.
+
+Optional `on_update_command` is executed directly (argv array, no shell) only when a WAN IP rotation succeeds across all subscribers (`RunOutcome::Updated`). It receives `DDNS_NEW_IP` and `DDNS_SUBSCRIBER_COUNT` in its environment and runs best-effort with a 15-second timeout — spawn errors, non-zero exits, and timeouts are logged without failing the run or reverting persisted state. This keeps desktop notifications (such as `notify-send` / D-Bus) and webhooks outside the core binary.
 
 Verify credentials and DNS records without mutating anything (`--check` performs remote verification for `cloudflare` only; `dynu` is skipped with a log message, and an empty `subscribers = []` list logs that no subscribers are configured and exits `0`):
 
@@ -142,7 +147,7 @@ All infrastructure dependencies (HTTP, filesystem, state, history) sit behind tr
 
 Import `nixosModules.default` and configure `services.ddns-monitor`:
 
-- Exposes `zone`, `credentialsFile`, `credentialsEnv`, and `credentialsCommand` on `services.ddns-monitor.subscribers`.
+- Exposes `zone`, `credentialsFile`, `credentialsEnv`, and `credentialsCommand` on `services.ddns-monitor.subscribers`, plus top-level `onUpdateCommand` (optional argv list emitted as `on_update_command`).
 - Uses `StateDirectory = "ddns-monitor"`, `LoadCredential` keyed on `${provider}-${domain}.secret` (when `credentialsFile` is set, avoiding collisions when multiple providers share a domain), and `SuccessExitStatus = [ 75 ]` (matching `EX_TEMPFAIL`).
 - Hardens the unit with `ProtectHome = true` by default — `credentialsCommand` executables must use absolute paths (systemd runs with a minimal `PATH`), and keys must live outside `/root` and `/home` (e.g. `/run/secrets`) or override `systemd.services.ddns-monitor.serviceConfig.ProtectHome = lib.mkForce false;`. Note that `LoadCredential` is auto-generated only for `credentialsFile`; using `LoadCredential` for a `credentialsCommand` key requires manually setting `systemd.services.ddns-monitor.serviceConfig.LoadCredential` and referencing `$CREDENTIALS_DIRECTORY/...`.
 - Runs as a oneshot systemd timer (`interval = "30min"`, `onBootSec = "5min"` defaults).
