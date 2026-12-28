@@ -12,6 +12,9 @@ use crate::domain::errors::ConfigError;
 /// Default timeout for credential resolution commands across all DDNS providers.
 pub const DEFAULT_CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Default timeout for `on_update_command` hook execution after a successful IP update.
+pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Maximum stdout size accepted from `credentials_command` (64 KiB).
 const MAX_CREDENTIAL_STDOUT_BYTES: usize = 64 * 1024;
 
@@ -316,6 +319,10 @@ pub struct AppConfig {
 
     /// Optional explicit path to the JSONL history audit log.
     pub history_path: Option<PathBuf>,
+
+    /// Optional command argv (executed directly, no shell) invoked after a successful IP update.
+    #[serde(default)]
+    pub on_update_command: Option<Vec<String>>,
 }
 
 /// Resolves a runtime data file path using precedence:
@@ -407,6 +414,14 @@ impl AppConfig {
                 )));
             }
             sub.credential_source()?;
+        }
+
+        if let Some(ref argv) = self.on_update_command
+            && (argv.is_empty() || argv[0].trim().is_empty())
+        {
+            return Err(ConfigError::Validation(
+                "on_update_command cannot be empty".to_string(),
+            ));
         }
 
         Ok(())

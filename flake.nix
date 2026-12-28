@@ -156,6 +156,10 @@
                   services.ddns-monitor = {
                     enable = true;
                     package = self.packages.${system}.ddns-monitor;
+                    onUpdateCommand = [
+                      "/run/current-system/sw/bin/notify-send"
+                      "DDNS Updated"
+                    ];
                     subscribers = [
                       {
                         provider = "cloudflare";
@@ -216,6 +220,51 @@
               "dynu-example.com.secret:/run/secrets/dynu"
             ];
             hasExactLoadCredentials = actualLoadCredentials == expectedLoadCredentials;
+            # Why: verify default (onUpdateCommand = null) omits on_update_command from TOML
+            # and invalid argv values trigger module assertions without aborting flake eval.
+            evalWithOnUpdate = onUpdate:
+              nixpkgs.lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.ddns-monitor
+                  {
+                    boot.loader.grub.enable = false;
+                    fileSystems."/" = {
+                      device = "none";
+                      fsType = "tmpfs";
+                    };
+                    system.stateVersion = "24.11";
+                    services.ddns-monitor = {
+                      enable = true;
+                      package = self.packages.${system}.ddns-monitor;
+                      onUpdateCommand = onUpdate;
+                      subscribers = [
+                        {
+                          provider = "cloudflare";
+                          domain = "env.example.com";
+                          credentialsEnv = "CF_API_TOKEN";
+                        }
+                      ];
+                    };
+                  }
+                ];
+              };
+            defaultEval = evalWithOnUpdate null;
+            defaultSvc = defaultEval.config.systemd.services.ddns-monitor.serviceConfig;
+            defaultExecMatch = builtins.match ".*--config ([^ ]+).*" defaultSvc.ExecStart;
+            defaultConfigCtx = plainPkgs.lib.filterAttrs
+              (k: _: plainPkgs.lib.hasSuffix "-ddns-monitor-config.toml.drv" k)
+              (builtins.getContext defaultSvc.ExecStart);
+            defaultConfigFile =
+              if defaultExecMatch == null || builtins.length (builtins.attrNames defaultConfigCtx) != 1
+              then throw "Could not extract default --config path from ExecStart: ${defaultSvc.ExecStart}"
+              else builtins.appendContext (builtins.head defaultExecMatch) defaultConfigCtx;
+            assertionFails = onUpdate:
+              plainPkgs.lib.any (a: !a.assertion) (evalWithOnUpdate onUpdate).config.assertions;
+            invalidOnUpdateRejected =
+              assertionFails [ ]
+              && assertionFails [ "" ]
+              && assertionFails [ "   " ];
           in
           plainPkgs.runCommand "nixos-module-check" { } ''
             set -euo pipefail
@@ -227,12 +276,22 @@
               echo 'FAIL: systemd service LoadCredential mismatch: got ${builtins.toJSON actualLoadCredentials}, expected ${builtins.toJSON expectedLoadCredentials}' >&2
               exit 1
             ''}
-            ${plainPkgs.python3}/bin/python3 - "${configFile}" <<'PY'
+            ${plainPkgs.lib.optionalString (!invalidOnUpdateRejected) ''
+              echo "FAIL: invalid onUpdateCommand values ([], [\"\"], [\"   \"]) did not all fail assertions" >&2
+              exit 1
+            ''}
+            ${plainPkgs.python3}/bin/python3 - "${configFile}" "${defaultConfigFile}" <<'PY'
             import sys
             import tomllib
 
             with open(sys.argv[1], "rb") as f:
                 data = tomllib.load(f)
+            with open(sys.argv[2], "rb") as f:
+                default_data = tomllib.load(f)
+
+            assert "on_update_command" not in default_data, (
+                f"expected default config to omit on_update_command, got: {default_data!r}"
+            )
 
             expected = {
                 "ip_providers": {
@@ -243,6 +302,10 @@
                         "https://icanhazip.com",
                     ],
                 },
+                "on_update_command": [
+                    "/run/current-system/sw/bin/notify-send",
+                    "DDNS Updated",
+                ],
                 "subscribers": [
                     {
                         "provider": "cloudflare",
@@ -276,6 +339,12 @@
 
             assert set(data.keys()) == set(expected.keys()), f"top-level keys mismatch: {data.keys()}"
             assert data["ip_providers"] == expected["ip_providers"], f"ip_providers mismatch: {data['ip_providers']!r}"
+            assert data["on_update_command"] == expected["on_update_command"], (
+                f"on_update_command mismatch: {data['on_update_command']!r}"
+            )
+            assert all(type(elem) is str for elem in data["on_update_command"]), (
+                f"on_update_command has non-str element: {data['on_update_command']!r}"
+            )
             assert len(data["subscribers"]) == len(expected["subscribers"]), (
                 f"subscriber count mismatch: {len(data['subscribers'])}"
             )

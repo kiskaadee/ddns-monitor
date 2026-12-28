@@ -1268,3 +1268,130 @@ provider = "cloudflare"
     assert_eq!(sub3.credentials_file, None);
     assert_eq!(sub3.credentials_command, None);
 }
+
+#[test]
+fn test_on_update_command_omitted_defaults_to_none() {
+    let toml_data = r#"
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#;
+
+    let config = AppConfig::from_toml(toml_data).expect("valid config without on_update_command");
+    assert_eq!(config.on_update_command, None);
+}
+
+#[test]
+fn test_on_update_command_valid_argv_parses() {
+    // Why: TOML top-level keys must precede table headers like [ip_providers] so they
+    // deserialize onto AppConfig rather than being scoped inside a subtable.
+    let toml_data = r#"
+on_update_command = ["/usr/bin/notify-send", "DDNS updated"]
+
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#;
+
+    let config = AppConfig::from_toml(toml_data).expect("valid config with on_update_command");
+    assert_eq!(
+        config.on_update_command,
+        Some(vec![
+            "/usr/bin/notify-send".to_string(),
+            "DDNS updated".to_string(),
+        ])
+    );
+}
+
+#[test]
+fn test_validation_rejects_empty_on_update_command_list() {
+    let toml_data = r#"
+on_update_command = []
+
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#;
+
+    match AppConfig::from_toml(toml_data) {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(
+                msg.contains("on_update_command"),
+                "expected 'on_update_command' in error, got: {msg}"
+            );
+        }
+        other => {
+            panic!("Expected Validation error for empty on_update_command list, got: {other:?}")
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_empty_on_update_command_program() {
+    let toml_data = r#"
+on_update_command = [""]
+
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#;
+
+    match AppConfig::from_toml(toml_data) {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(
+                msg.contains("on_update_command"),
+                "expected 'on_update_command' in error, got: {msg}"
+            );
+        }
+        other => {
+            panic!("Expected Validation error for empty on_update_command program, got: {other:?}")
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_whitespace_on_update_command_program() {
+    for raw_argv in [r#"["   "]"#, r#"["\t\n"]"#] {
+        let toml_data = format!(
+            r#"
+on_update_command = {raw_argv}
+
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#
+        );
+
+        match AppConfig::from_toml(&toml_data) {
+            Err(ConfigError::Validation(msg)) => {
+                assert!(
+                    msg.contains("on_update_command"),
+                    "expected 'on_update_command' in error for {raw_argv}, got: {msg}"
+                );
+            }
+            other => panic!(
+                "Expected Validation error for whitespace on_update_command program ({raw_argv}), got: {other:?}"
+            ),
+        }
+    }
+}

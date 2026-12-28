@@ -33,6 +33,7 @@ flowchart TD
 5. **Cloudflare minimal mutation**: `CloudflareUpdater` requires exact `result.len() == 1` for both zone and `A` record lookups, skips `PATCH` when the IP already matches, and sends only `{"content": "<ip>"}` so existing `proxied` and `ttl` settings stay authoritative in Cloudflare (see [ADR-0002](docs/adr/0002-cloudflare-zone-only-patch.md)).
 6. **Secret hygiene**: Credentials are never stored in `config.toml` or echoed in error/log messages across `ConfigError` or `UpdateError`.
 7. **Deterministic failure semantics**: Transient offline/all-provider failures exit `75` (`EX_TEMPFAIL`); configuration, auth, and deterministic request/update failures exit `1` (see [ADR-0003](docs/adr/0003-lazy-credentials-and-ex-tempfail.md)).
+8. **Desktop-agnostic post-update hook**: `on_update_command` runs as a best-effort external argv command (no shell, 15s timeout) only after `RunOutcome::Updated`, receiving `DDNS_NEW_IP` and `DDNS_SUBSCRIBER_COUNT`. Desktop notifications (e.g. `notify-send` / D-Bus) or webhooks remain external consumers rather than coupling `ddns-monitor` to a desktop environment.
 
 ---
 
@@ -40,13 +41,13 @@ flowchart TD
 
 | Layer / File | Responsibility |
 | :--- | :--- |
-| `src/main.rs` | Parses CLI flags (`-c`/`--config`, `--check`, `-h`/`--help`), resolves config path (`--config` → `DDNS_CONFIG_PATH` → `./config.toml` → `$HOME/.config/ddns-monitor/config.toml` → `/etc/ddns-monitor/config.toml`), wires `DdnsUpdater` plugins, executes `--check` or `IpMonitorService::run()`, and maps outcomes to exit codes (`0`, `1`, `75`). |
-| `src/config.rs` | Deserializes and validates `AppConfig`, `IpProvidersConfig`, and `SubscriberConfig`; owns `CredentialSource` (`Env`, `File`, direct-argv `Command`), `DEFAULT_CREDENTIAL_TIMEOUT` (15s), and `resolve_data_file` path precedence. |
+| `src/main.rs` | Parses CLI flags (`-c`/`--config`, `--check`, `-h`/`--help`), resolves config path (`--config` → `DDNS_CONFIG_PATH` → `./config.toml` → `$HOME/.config/ddns-monitor/config.toml` → `/etc/ddns-monitor/config.toml`), wires `DdnsUpdater` plugins, executes `--check` or `IpMonitorService::run()`, runs best-effort `on_update_command` (after `RunOutcome::Updated`, stripping configured `credentials_env` vars), and maps outcomes to exit codes (`0`, `1`, `75`). |
+| `src/config.rs` | Deserializes and validates `AppConfig`, `IpProvidersConfig`, and `SubscriberConfig`; owns `CredentialSource` (`Env`, `File`, direct-argv `Command`), `DEFAULT_CREDENTIAL_TIMEOUT` (15s), `on_update_command`, `DEFAULT_HOOK_TIMEOUT` (15s), and `resolve_data_file` path precedence. |
 | `src/domain/models.rs` | Core value types: `MonitorState`, `IpDiscoveryResult`, `HistoryEntry`, `SubscriberResult`. |
 | `src/domain/validation.rs` | Public IPv4 validation and round-robin provider rotation index calculation. |
 | `src/domain/traits.rs` | Infrastructure boundaries: `IpResolver`, `DdnsUpdater` (with `check()` and default `supports_check() -> bool { false }`), `StateRepository`, and `HistoryRepository`. |
 | `src/domain/errors.rs` | Typed `thiserror` enums: `ResolveError`, `UpdateError`, `StateError`, `HistoryError`, `ConfigError`. |
-| `src/service.rs` | `IpMonitorService` orchestrating load → discover → compare → fan-out → state/history persistence and returning `RunOutcome` (`NoChange`, `Updated`, `PartialFailure`, `AllFailed`). |
+| `src/service.rs` | `IpMonitorService` orchestrating load → discover → compare → fan-out → state/history persistence, returning `RunOutcome` (`NoChange`, `Updated`, `PartialFailure`, `AllFailed`). |
 | `src/infra/http_resolver.rs` | Synchronous `ureq` client rotating across `ip_providers.urls` with fallback on HTTP errors or invalid IPs. |
 | `src/infra/state_store.rs` | `JsonStateRepository`: atomic temp-file write + rename for `state.json`. |
 | `src/infra/history_store.rs` | `JsonlHistoryRepository`: append-only JSONL audit log (`history.jsonl`). |

@@ -20,13 +20,15 @@ let
   }) cfg.subscribers;
 
   # Build the declarative TOML configuration file
-  configFile = tomlFormat.generate "ddns-monitor-config.toml" {
+  configFile = tomlFormat.generate "ddns-monitor-config.toml" ({
     ip_providers = {
       urls = cfg.ipProviders.urls;
       timeout_secs = cfg.ipProviders.timeoutSecs;
     };
     subscribers = subscribersConfig;
-  };
+  } // lib.optionalAttrs (cfg.onUpdateCommand != null) {
+    on_update_command = cfg.onUpdateCommand;
+  });
 
   # Extract subscribers that use credentialsFile for LoadCredential generation and validation.
   # Why: prefix with sub.provider to prevent filename collisions when multiple
@@ -141,6 +143,26 @@ in
       default = [ ];
       description = "List of dynamic DNS subscribers to notify upon IP change.";
     };
+
+    onUpdateCommand = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf lib.types.str);
+      default = null;
+      description = ''
+        Optional argv command (executed directly, no shell) invoked after a
+        successful WAN IP rotation (`RunOutcome::Updated`).
+
+        The hook receives `DDNS_NEW_IP` and `DDNS_SUBSCRIBER_COUNT` in its
+        environment and runs best-effort with a 15-second timeout: spawn errors,
+        non-zero exits, and timeouts are logged without failing the run or
+        reverting persisted state.
+
+        Executables should use absolute paths because systemd runs with a
+        minimal PATH. Note that ProtectHome = true blocks invoking binaries
+        under /root or /home; override
+        systemd.services.ddns-monitor.serviceConfig.ProtectHome = lib.mkForce false;
+        if needed.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -155,6 +177,15 @@ in
       {
         assertion = lib.length (lib.unique credIds) == lib.length credIds;
         message = "services.ddns-monitor.subscribers with credentialsFile must have unique LoadCredential IDs (\"\${provider}-\${domain}.secret\").";
+      }
+      {
+        assertion =
+          cfg.onUpdateCommand == null
+          || (
+            cfg.onUpdateCommand != [ ]
+            && builtins.match "[[:space:]]*" (builtins.head cfg.onUpdateCommand) == null
+          );
+        message = "services.ddns-monitor.onUpdateCommand must be null or a non-empty list with a non-blank executable path.";
       }
     ];
 
