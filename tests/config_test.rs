@@ -1,4 +1,6 @@
-use ddns_monitor::config::{AppConfig, CredentialSource, SubscriberConfig, resolve_data_file};
+use ddns_monitor::config::{
+    AppConfig, CredentialSource, DEFAULT_CREDENTIAL_TIMEOUT, SubscriberConfig, resolve_data_file,
+};
 use ddns_monitor::domain::errors::ConfigError;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -215,13 +217,19 @@ fn test_resolve_credential_from_env() {
     // Before setting env var
     let guard = EnvVarGuard::remove(var_name);
     assert!(matches!(
-        sub.resolve_credential(),
+        sub.credential_source()
+            .unwrap()
+            .resolve(DEFAULT_CREDENTIAL_TIMEOUT),
         Err(ConfigError::MissingEnvVar { .. })
     ));
 
     // After setting env var
     guard.set_value("secret123");
-    let secret = sub.resolve_credential().expect("resolved from env");
+    let secret = sub
+        .credential_source()
+        .unwrap()
+        .resolve(DEFAULT_CREDENTIAL_TIMEOUT)
+        .expect("resolved from env");
     assert_eq!(secret, "secret123");
 }
 
@@ -238,7 +246,11 @@ fn test_resolve_credential_from_file() {
         credentials_command: None,
     };
 
-    let secret = sub.resolve_credential().expect("resolved from file");
+    let secret = sub
+        .credential_source()
+        .unwrap()
+        .resolve(DEFAULT_CREDENTIAL_TIMEOUT)
+        .expect("resolved from file");
     assert_eq!(secret, "my-file-secret");
 }
 
