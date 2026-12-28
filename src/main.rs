@@ -452,7 +452,7 @@ mod tests {
 
     #[test]
     fn test_run_on_update_command_times_out_and_reaps_child() {
-        let argv = vec!["sh".to_string(), "-c".to_string(), "sleep 10".to_string()];
+        let argv = vec!["sleep".to_string(), "10".to_string()];
         let start = Instant::now();
         let outcome = run_on_update_command(
             &argv,

@@ -1223,8 +1223,8 @@ credentials_env = "CF_HOOK_NZ_TOKEN"
         "expected stderr to log non-zero exit status, got:\n{stderr}"
     );
     assert!(
-        stderr.contains('7'),
-        "expected stderr to include exit code 7, got:\n{stderr}"
+        stderr.contains("exit status: 7"),
+        "expected stderr to include 'exit status: 7', got:\n{stderr}"
     );
 }
 
