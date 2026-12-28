@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ddns_monitor::config::{AppConfig, DEFAULT_HOOK_TIMEOUT};
+use ddns_monitor::config::{AppConfig, CredentialSource, DEFAULT_HOOK_TIMEOUT, SubscriberConfig};
 use ddns_monitor::domain::errors::{ResolveError, UpdateError};
 use ddns_monitor::domain::traits::DdnsUpdater;
 use ddns_monitor::infra::history_store::JsonlHistoryRepository;
@@ -206,6 +206,22 @@ fn run_on_update_command(
     }
 }
 
+/// Resolves a subscriber's configured credential source or exits with status 1 on error.
+fn resolve_credential_source(sub: &SubscriberConfig) -> CredentialSource {
+    match sub.credential_source() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!(
+                "Invalid credential configuration for '{}': {}",
+                sub.domain,
+                e
+            );
+            eprintln!("Credential config error for {}: {}", sub.domain, e);
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
 
@@ -268,18 +284,7 @@ fn main() {
     for sub in &config.subscribers {
         match sub.provider.as_str() {
             "dynu" => {
-                let cred_source = match sub.credential_source() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        log::error!(
-                            "Invalid credential configuration for '{}': {}",
-                            sub.domain,
-                            e
-                        );
-                        eprintln!("Credential config error for {}: {}", sub.domain, e);
-                        std::process::exit(1);
-                    }
-                };
+                let cred_source = resolve_credential_source(sub);
                 updaters.push(Box::new(DynuUpdater::new(
                     &sub.domain,
                     cred_source,
@@ -287,18 +292,7 @@ fn main() {
                 )));
             }
             "cloudflare" => {
-                let cred_source = match sub.credential_source() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        log::error!(
-                            "Invalid credential configuration for '{}': {}",
-                            sub.domain,
-                            e
-                        );
-                        eprintln!("Credential config error for {}: {}", sub.domain, e);
-                        std::process::exit(1);
-                    }
-                };
+                let cred_source = resolve_credential_source(sub);
                 let zone = sub.zone.as_deref().unwrap_or(&sub.domain).trim();
                 let updater = match cf_base_url.as_deref() {
                     Some(url) => CloudflareUpdater::with_base_url(
