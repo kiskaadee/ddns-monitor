@@ -300,5 +300,40 @@ fn test_dynu_credential_resolution_failure_maps_to_configuration_error_without_l
         !rendered.contains(canary),
         "credential canary leaked in error output: {rendered}"
     );
+    let debug = format!("{err:?}");
+    assert!(
+        !debug.contains(canary),
+        "credential canary leaked in debug output: {debug}"
+    );
     m_get.assert();
+}
+
+#[test]
+fn test_dynu_bad_uri_maps_to_configuration_error_without_secret_leak() {
+    let canary = "dynu-bad-uri-secret-canary";
+    let updater = DynuUpdater::with_endpoint(
+        "test.example.com",
+        cmd_password(canary),
+        "not-a-valid-uri",
+        Duration::from_secs(2),
+    );
+
+    let err = updater.update(Ipv4Addr::new(198, 51, 100, 5)).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            UpdateError::ConfigurationError { provider, .. } if provider == "dynu:test.example.com"
+        ),
+        "expected ConfigurationError for provider 'dynu:test.example.com', got {err:?}"
+    );
+    let rendered = err.to_string();
+    assert!(
+        !rendered.contains(canary),
+        "credential canary leaked in error output: {rendered}"
+    );
+    let debug = format!("{err:?}");
+    assert!(
+        !debug.contains(canary),
+        "credential canary leaked in debug output: {debug}"
+    );
 }

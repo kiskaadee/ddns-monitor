@@ -424,6 +424,38 @@ credentials_command = ["sh", "-c", 'touch "{}" && echo dummy-token']
 }
 
 #[test]
+fn test_cli_check_dynu_invalid_credential_config_exits_1() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("check_dynu_invalid_cred_cfg");
+    let cfg_path = write_config(
+        temp_dir.path(),
+        r#"
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 1
+
+[[subscribers]]
+provider = "dynu"
+domain = "home.example.org"
+credentials_command = []
+"#,
+    );
+
+    let output = Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("run --check with invalid dynu credential config");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Subscriber for domain 'home.example.org' has empty credentials_command"),
+        "expected empty credentials_command validation error in stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
 fn test_cli_check_cloudflare_success_exits_0() {
     let bin = env!("CARGO_BIN_EXE_ddns-monitor");
     let temp_dir = TempDirGuard::new("check_cf_ok");

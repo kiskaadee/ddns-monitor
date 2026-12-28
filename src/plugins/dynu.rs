@@ -52,6 +52,48 @@ impl DynuUpdater {
             agent,
         }
     }
+
+    fn redact_secret(text: &str, secret: &str) -> String {
+        if secret.is_empty() {
+            text.to_string()
+        } else {
+            text.replace(secret, "[REDACTED]")
+        }
+    }
+
+    fn map_ureq_error(&self, err: ureq::Error, secret: &str) -> UpdateError {
+        // Why: Dynu sends the credential in the URL query string, so configuration-class
+        // errors must use fixed messages that never echo raw URIs or query parameters,
+        // and other errors redact the secret as defense-in-depth.
+        match err {
+            // Why: request-building, URI, proxy, and TLS-policy errors are deterministic
+            // configuration bugs that must exit 1 instead of retryable EX_TEMPFAIL (75).
+            ureq::Error::Http(_) => UpdateError::ConfigurationError {
+                provider: self.name.clone(),
+                details: "Invalid Dynu HTTP request configuration".to_string(),
+            },
+            ureq::Error::BadUri(_) => UpdateError::ConfigurationError {
+                provider: self.name.clone(),
+                details: "Invalid Dynu endpoint URI".to_string(),
+            },
+            ureq::Error::InvalidProxyUrl => UpdateError::ConfigurationError {
+                provider: self.name.clone(),
+                details: "Invalid proxy URL for Dynu request".to_string(),
+            },
+            ureq::Error::RequireHttpsOnly(_) => UpdateError::ConfigurationError {
+                provider: self.name.clone(),
+                details: "Dynu endpoint requires HTTPS".to_string(),
+            },
+            ureq::Error::TlsRequired => UpdateError::ConfigurationError {
+                provider: self.name.clone(),
+                details: "TLS is required for Dynu endpoint".to_string(),
+            },
+            other => UpdateError::NetworkError {
+                provider: self.name.clone(),
+                details: Self::redact_secret(&other.to_string(), secret),
+            },
+        }
+    }
 }
 
 impl DdnsUpdater for DynuUpdater {
@@ -86,10 +128,7 @@ impl DdnsUpdater for DynuUpdater {
             .header("User-Agent", "ddns-monitor/0.1.0")
             .call();
 
-        let mut response = resp.map_err(|e| UpdateError::NetworkError {
-            provider: self.name.clone(),
-            details: e.to_string(),
-        })?;
+        let mut response = resp.map_err(|e| self.map_ureq_error(e, &credential))?;
 
         let status_code = response.status();
         let body = response
@@ -101,12 +140,13 @@ impl DdnsUpdater for DynuUpdater {
             })?;
 
         let trimmed = body.trim();
-        log::debug!("Dynu response (status {}): '{}'", status_code, trimmed);
+        let safe_body = Self::redact_secret(trimmed, &credential);
+        log::debug!("Dynu response (status {}): '{}'", status_code, safe_body);
 
         if !status_code.is_success() {
             return Err(UpdateError::NetworkError {
                 provider: self.name.clone(),
-                details: format!("HTTP {} from Dynu: {}", status_code, trimmed),
+                details: format!("HTTP {} from Dynu: {}", status_code, safe_body),
             });
         }
 
@@ -121,7 +161,7 @@ impl DdnsUpdater for DynuUpdater {
         } else {
             Err(UpdateError::ProviderRejected {
                 provider: self.name.clone(),
-                message: trimmed.to_string(),
+                message: safe_body,
             })
         }
     }
