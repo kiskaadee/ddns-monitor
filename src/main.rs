@@ -115,36 +115,57 @@ fn is_allowed_cf_base_url(url: &str) -> bool {
     false
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HookOutcome {
+    Succeeded,
+    Empty,
+    SpawnFailed,
+    TimedOut,
+    NonZeroExit,
+    WaitFailed,
+}
+
 /// Executes the configured `on_update_command` hook directly (no shell) with a bounded timeout.
 ///
 /// Hook failures are logged as errors and never panic, revert state, or alter the CLI exit code.
+/// On timeout, `child.kill()` terminates the direct child PID only (systemd cgroups clean up any
+/// remaining descendants on oneshot units).
 fn run_on_update_command(
     argv: &[String],
     ip: Ipv4Addr,
     subscriber_count: usize,
     timeout: Duration,
-) {
+    removed_env_vars: &[String],
+) -> HookOutcome {
     let Some((program, args)) = argv.split_first() else {
         log::error!("on_update_command is empty; skipping hook execution");
-        return;
+        return HookOutcome::Empty;
     };
 
-    let mut child = match Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    for var in removed_env_vars {
+        cmd.env_remove(var);
+    }
+    // Why: silence stdout to avoid pipe pollution or inherited FD holds while preserving stderr
+    // so hook diagnostics still reach journald or the caller.
+    let mut child = match cmd
         .env("DDNS_NEW_IP", ip.to_string())
         .env("DDNS_SUBSCRIBER_COUNT", subscriber_count.to_string())
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
     {
         Ok(child) => child,
         Err(e) => {
             log::error!("on_update_command failed to spawn '{}': {}", program, e);
-            return;
+            return HookOutcome::SpawnFailed;
         }
     };
 
     // Why: poll with try_wait so a hung post-update hook cannot block systemd timers indefinitely.
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -154,11 +175,12 @@ fn run_on_update_command(
                         program,
                         status
                     );
+                    return HookOutcome::NonZeroExit;
                 }
-                return;
+                return HookOutcome::Succeeded;
             }
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
                     log::error!(
@@ -166,7 +188,7 @@ fn run_on_update_command(
                         program,
                         timeout
                     );
-                    return;
+                    return HookOutcome::TimedOut;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -178,7 +200,7 @@ fn run_on_update_command(
                     program,
                     e
                 );
-                return;
+                return HookOutcome::WaitFailed;
             }
         }
     }
@@ -377,7 +399,18 @@ fn main() {
                 ip
             );
             if let Some(ref argv) = config.on_update_command {
-                run_on_update_command(argv, ip, subscribers.len(), DEFAULT_HOOK_TIMEOUT);
+                let removed_env_vars = config
+                    .subscribers
+                    .iter()
+                    .filter_map(|s| s.credentials_env.as_deref().map(str::to_owned))
+                    .collect::<Vec<_>>();
+                run_on_update_command(
+                    argv,
+                    ip,
+                    subscribers.len(),
+                    DEFAULT_HOOK_TIMEOUT,
+                    &removed_env_vars,
+                );
             }
             std::process::exit(0);
         }
@@ -410,5 +443,30 @@ fn main() {
             eprintln!("Service error: {}", e);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_run_on_update_command_times_out_and_reaps_child() {
+        let argv = vec!["sh".to_string(), "-c".to_string(), "sleep 10".to_string()];
+        let start = Instant::now();
+        let outcome = run_on_update_command(
+            &argv,
+            Ipv4Addr::new(203, 0, 113, 10),
+            1,
+            Duration::from_millis(100),
+            &[],
+        );
+        let elapsed = start.elapsed();
+
+        assert_eq!(outcome, HookOutcome::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hook timeout waited {elapsed:?} for sleeping child"
+        );
     }
 }

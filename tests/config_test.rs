@@ -1312,14 +1312,62 @@ credentials_env = "CF_API_TOKEN"
 }
 
 #[test]
-fn test_validation_rejects_empty_on_update_command() {
-    // Why: empty argv or a blank program name cannot execute a hook and must fail fast
-    // at config validation time rather than silently failing after an IP change.
-    for (label, raw_argv) in [
-        ("empty list", "[]"),
-        ("empty program", r#"[""]"#),
-        ("whitespace program", r#"["   "]"#),
-    ] {
+fn test_validation_rejects_empty_on_update_command_list() {
+    let toml_data = r#"
+on_update_command = []
+
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#;
+
+    match AppConfig::from_toml(toml_data) {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(
+                msg.contains("on_update_command"),
+                "expected 'on_update_command' in error, got: {msg}"
+            );
+        }
+        other => {
+            panic!("Expected Validation error for empty on_update_command list, got: {other:?}")
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_empty_on_update_command_program() {
+    let toml_data = r#"
+on_update_command = [""]
+
+[ip_providers]
+urls = ["https://api.ipify.org"]
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ssh.example.com"
+credentials_env = "CF_API_TOKEN"
+"#;
+
+    match AppConfig::from_toml(toml_data) {
+        Err(ConfigError::Validation(msg)) => {
+            assert!(
+                msg.contains("on_update_command"),
+                "expected 'on_update_command' in error, got: {msg}"
+            );
+        }
+        other => {
+            panic!("Expected Validation error for empty on_update_command program, got: {other:?}")
+        }
+    }
+}
+
+#[test]
+fn test_validation_rejects_whitespace_on_update_command_program() {
+    for raw_argv in [r#"["   "]"#, r#"["\t\n"]"#] {
         let toml_data = format!(
             r#"
 on_update_command = {raw_argv}
@@ -1338,12 +1386,12 @@ credentials_env = "CF_API_TOKEN"
             Err(ConfigError::Validation(msg)) => {
                 assert!(
                     msg.contains("on_update_command"),
-                    "expected 'on_update_command' in error for {label}, got: {msg}"
+                    "expected 'on_update_command' in error for {raw_argv}, got: {msg}"
                 );
             }
-            other => {
-                panic!("Expected Validation error for on_update_command ({label}), got: {other:?}")
-            }
+            other => panic!(
+                "Expected Validation error for whitespace on_update_command program ({raw_argv}), got: {other:?}"
+            ),
         }
     }
 }

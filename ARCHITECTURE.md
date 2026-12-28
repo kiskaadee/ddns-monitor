@@ -41,13 +41,13 @@ flowchart TD
 
 | Layer / File | Responsibility |
 | :--- | :--- |
-| `src/main.rs` | Parses CLI flags (`-c`/`--config`, `--check`, `-h`/`--help`), resolves config path (`--config` → `DDNS_CONFIG_PATH` → `./config.toml` → `$HOME/.config/ddns-monitor/config.toml` → `/etc/ddns-monitor/config.toml`), wires `DdnsUpdater` plugins, executes `--check` or `IpMonitorService::run()`, and maps outcomes to exit codes (`0`, `1`, `75`). |
-| `src/config.rs` | Deserializes and validates `AppConfig`, `IpProvidersConfig`, and `SubscriberConfig`; owns `CredentialSource` (`Env`, `File`, direct-argv `Command`), `DEFAULT_CREDENTIAL_TIMEOUT` (15s), and `resolve_data_file` path precedence. |
+| `src/main.rs` | Parses CLI flags (`-c`/`--config`, `--check`, `-h`/`--help`), resolves config path (`--config` → `DDNS_CONFIG_PATH` → `./config.toml` → `$HOME/.config/ddns-monitor/config.toml` → `/etc/ddns-monitor/config.toml`), wires `DdnsUpdater` plugins, executes `--check` or `IpMonitorService::run()`, runs best-effort `on_update_command` (after `RunOutcome::Updated`, stripping configured `credentials_env` vars), and maps outcomes to exit codes (`0`, `1`, `75`). |
+| `src/config.rs` | Deserializes and validates `AppConfig`, `IpProvidersConfig`, and `SubscriberConfig`; owns `CredentialSource` (`Env`, `File`, direct-argv `Command`), `DEFAULT_CREDENTIAL_TIMEOUT` (15s), `on_update_command`, `DEFAULT_HOOK_TIMEOUT` (15s), and `resolve_data_file` path precedence. |
 | `src/domain/models.rs` | Core value types: `MonitorState`, `IpDiscoveryResult`, `HistoryEntry`, `SubscriberResult`. |
 | `src/domain/validation.rs` | Public IPv4 validation and round-robin provider rotation index calculation. |
 | `src/domain/traits.rs` | Infrastructure boundaries: `IpResolver`, `DdnsUpdater` (with `check()` and default `supports_check() -> bool { false }`), `StateRepository`, and `HistoryRepository`. |
 | `src/domain/errors.rs` | Typed `thiserror` enums: `ResolveError`, `UpdateError`, `StateError`, `HistoryError`, `ConfigError`. |
-| `src/service.rs` | `IpMonitorService` orchestrating load → discover → compare → fan-out → state/history persistence → best-effort `on_update_command` hook (on `Updated` only), returning `RunOutcome` (`NoChange`, `Updated`, `PartialFailure`, `AllFailed`). |
+| `src/service.rs` | `IpMonitorService` orchestrating load → discover → compare → fan-out → state/history persistence, returning `RunOutcome` (`NoChange`, `Updated`, `PartialFailure`, `AllFailed`). |
 | `src/infra/http_resolver.rs` | Synchronous `ureq` client rotating across `ip_providers.urls` with fallback on HTTP errors or invalid IPs. |
 | `src/infra/state_store.rs` | `JsonStateRepository`: atomic temp-file write + rename for `state.json`. |
 | `src/infra/history_store.rs` | `JsonlHistoryRepository`: append-only JSONL audit log (`history.jsonl`). |

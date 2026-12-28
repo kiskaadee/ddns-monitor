@@ -1146,7 +1146,7 @@ credentials_env = "CF_HOOK_CHECK_TOKEN"
 }
 
 #[test]
-fn test_cli_on_update_command_nonzero_exit_preserves_exit_0_and_state() {
+fn test_cli_on_update_command_nonzero_exit_does_not_fail_run() {
     let bin = env!("CARGO_BIN_EXE_ddns-monitor");
     let temp_dir = TempDirGuard::new("hook_nonzero_exit");
     let state_path = temp_dir.path().join("state.json");
@@ -1215,13 +1215,21 @@ credentials_env = "CF_HOOK_NZ_TOKEN"
         "state.json missing updated IP:\n{state_content}"
     );
     assert!(
-        stderr.contains("on_update_command"),
-        "expected stderr to log error mentioning on_update_command, got:\n{stderr}"
+        stderr.contains("hook-canary"),
+        "expected hook stderr canary to be preserved, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("exited with non-zero status"),
+        "expected stderr to log non-zero exit status, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains('7'),
+        "expected stderr to include exit code 7, got:\n{stderr}"
     );
 }
 
 #[test]
-fn test_cli_on_update_command_missing_binary_preserves_exit_0_and_state() {
+fn test_cli_on_update_command_missing_binary_does_not_fail_run() {
     let bin = env!("CARGO_BIN_EXE_ddns-monitor");
     let temp_dir = TempDirGuard::new("hook_missing_binary");
     let state_path = temp_dir.path().join("state.json");
@@ -1288,7 +1296,355 @@ credentials_env = "CF_HOOK_MISSING_TOKEN"
         "state.json missing updated IP:\n{state_content}"
     );
     assert!(
-        stderr.contains("on_update_command"),
-        "expected stderr to log error mentioning on_update_command, got:\n{stderr}"
+        stderr.contains("failed to spawn"),
+        "expected stderr to log spawn failure, got:\n{stderr}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cli_on_update_command_executes_without_shell() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("hook_no_shell");
+    let state_path = temp_dir.path().join("state.json");
+    let history_path = temp_dir.path().join("history.jsonl");
+    let out_path = temp_dir.path().join("arg.txt");
+    let script_path = temp_dir.path().join("record_arg.sh");
+
+    fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"{}\"\n",
+            out_path.display()
+        ),
+    )
+    .expect("write hook script");
+    let mut perms = fs::metadata(&script_path)
+        .expect("stat hook script")
+        .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).expect("chmod hook script");
+
+    let mut ip_server = mockito::Server::new();
+    let m_ip = ip_server
+        .mock("GET", "/ip")
+        .with_status(200)
+        .with_body("203.0.113.10\n")
+        .create();
+
+    let mut cf_server = mockito::Server::new();
+    let (m_zone, m_rec, m_patch) = setup_cf_update_mocks(
+        &mut cf_server,
+        "example.com",
+        "home.example.com",
+        "198.51.100.1",
+    );
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
+            r#"
+state_path = "{}"
+history_path = "{}"
+on_update_command = ["{}", "$DDNS_NEW_IP; echo injected"]
+
+[ip_providers]
+urls = ["{}/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "home.example.com"
+zone = "example.com"
+credentials_env = "CF_HOOK_NOSHELL_TOKEN"
+"#,
+            state_path.display(),
+            history_path.display(),
+            script_path.display(),
+            ip_server.url()
+        ),
+    );
+
+    let output = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_HOOK_NOSHELL_TOKEN", "secret-hook-noshell")
+        .output()
+        .expect("run ddns-monitor with direct argv hook");
+
+    m_ip.assert();
+    m_zone.assert();
+    m_rec.assert();
+    m_patch.assert();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let recorded = fs::read_to_string(&out_path).expect("read recorded arg");
+    assert_eq!(recorded, "$DDNS_NEW_IP; echo injected\n");
+}
+
+#[test]
+fn test_cli_on_update_command_skipped_on_partial_failure() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("hook_skipped_partial_fail");
+    let state_path = temp_dir.path().join("state.json");
+    let history_path = temp_dir.path().join("history.jsonl");
+    let marker_path = temp_dir.path().join("hook_marker");
+
+    let mut ip_server = mockito::Server::new();
+    let m_ip = ip_server
+        .mock("GET", "/ip")
+        .with_status(200)
+        .with_body("203.0.113.10\n")
+        .create();
+
+    let mut cf_server = mockito::Server::new();
+    let (m_zone_ok, m_rec_ok, m_patch_ok) = setup_cf_update_mocks(
+        &mut cf_server,
+        "ok.example.com",
+        "ok.example.com",
+        "198.51.100.1",
+    );
+    let m_zone_fail = cf_server
+        .mock("GET", "/zones")
+        .match_query(mockito::Matcher::UrlEncoded(
+            "name".into(),
+            "fail.example.com".into(),
+        ))
+        .with_status(500)
+        .create();
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
+            r#"
+state_path = "{}"
+history_path = "{}"
+on_update_command = ["sh", "-c", 'touch "{}"']
+
+[ip_providers]
+urls = ["{}/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "ok.example.com"
+zone = "ok.example.com"
+credentials_env = "CF_HOOK_PARTIAL_TOKEN"
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "fail.example.com"
+zone = "fail.example.com"
+credentials_env = "CF_HOOK_PARTIAL_TOKEN"
+"#,
+            state_path.display(),
+            history_path.display(),
+            marker_path.display(),
+            ip_server.url()
+        ),
+    );
+
+    let output = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_HOOK_PARTIAL_TOKEN", "secret-hook-partial")
+        .output()
+        .expect("run ddns-monitor on partial failure");
+
+    m_ip.assert();
+    m_zone_ok.assert();
+    m_rec_ok.assert();
+    m_patch_ok.assert();
+    m_zone_fail.assert();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        !marker_path.exists(),
+        "on_update_command must not run on PartialFailure"
+    );
+}
+
+#[test]
+fn test_cli_on_update_command_removes_configured_credentials_env() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("hook_strips_cred_env");
+    let state_path = temp_dir.path().join("state.json");
+    let history_path = temp_dir.path().join("history.jsonl");
+    let out_path = temp_dir.path().join("hook_env.txt");
+
+    let mut ip_server = mockito::Server::new();
+    let m_ip = ip_server
+        .mock("GET", "/ip")
+        .with_status(200)
+        .with_body("203.0.113.10\n")
+        .create();
+
+    let mut cf_server = mockito::Server::new();
+    let (m_zone, m_rec, m_patch) = setup_cf_update_mocks(
+        &mut cf_server,
+        "example.com",
+        "home.example.com",
+        "198.51.100.1",
+    );
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
+            r#"
+state_path = "{}"
+history_path = "{}"
+on_update_command = ["sh", "-c", 'printf "%s\n" "${{CF_API_TOKEN:-UNSET}}" > "{}"']
+
+[ip_providers]
+urls = ["{}/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "home.example.com"
+zone = "example.com"
+credentials_env = "CF_API_TOKEN"
+"#,
+            state_path.display(),
+            history_path.display(),
+            out_path.display(),
+            ip_server.url()
+        ),
+    );
+
+    let output = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_API_TOKEN", "secret-canary")
+        .output()
+        .expect("run ddns-monitor checking env removal");
+
+    m_ip.assert();
+    m_zone.assert();
+    m_rec.assert();
+    m_patch.assert();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let hook_env = fs::read_to_string(&out_path).expect("read hook env output");
+    assert_eq!(hook_env, "UNSET\n");
+}
+
+#[test]
+fn test_cli_on_update_command_reports_multiple_subscriber_count() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("hook_multi_subscribers");
+    let state_path = temp_dir.path().join("state.json");
+    let history_path = temp_dir.path().join("history.jsonl");
+    let out_path = temp_dir.path().join("hook_multi.txt");
+
+    let mut ip_server = mockito::Server::new();
+    let m_ip = ip_server
+        .mock("GET", "/ip")
+        .with_status(200)
+        .with_body("203.0.113.10\n")
+        .create();
+
+    let mut cf_server = mockito::Server::new();
+    let m_z1 = mock_cf_zone(&mut cf_server, "one.example.com", "z1");
+    let m_r1 = cf_server
+        .mock("GET", "/zones/z1/dns_records")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("type".into(), "A".into()),
+            mockito::Matcher::UrlEncoded("name".into(), "one.example.com".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{"success":true,"result":[{"id":"r1","content":"198.51.100.1"}],"errors":[]}"#,
+        )
+        .create();
+    let m_p1 = cf_server
+        .mock("PATCH", "/zones/z1/dns_records/r1")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"success":true,"errors":[]}"#)
+        .create();
+
+    let m_z2 = mock_cf_zone(&mut cf_server, "two.example.com", "z2");
+    let m_r2 = cf_server
+        .mock("GET", "/zones/z2/dns_records")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("type".into(), "A".into()),
+            mockito::Matcher::UrlEncoded("name".into(), "two.example.com".into()),
+        ]))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            r#"{"success":true,"result":[{"id":"r2","content":"198.51.100.2"}],"errors":[]}"#,
+        )
+        .create();
+    let m_p2 = cf_server
+        .mock("PATCH", "/zones/z2/dns_records/r2")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"success":true,"errors":[]}"#)
+        .create();
+
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
+            r#"
+state_path = "{}"
+history_path = "{}"
+on_update_command = ["sh", "-c", 'printf "%s\n%s\n" "$DDNS_NEW_IP" "$DDNS_SUBSCRIBER_COUNT" > "{}"']
+
+[ip_providers]
+urls = ["{}/ip"]
+timeout_secs = 2
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "one.example.com"
+zone = "one.example.com"
+credentials_env = "CF_HOOK_MULTI_TOKEN"
+
+[[subscribers]]
+provider = "cloudflare"
+domain = "two.example.com"
+zone = "two.example.com"
+credentials_env = "CF_HOOK_MULTI_TOKEN"
+"#,
+            state_path.display(),
+            history_path.display(),
+            out_path.display(),
+            ip_server.url()
+        ),
+    );
+
+    let output = Command::new(bin)
+        .args(["--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .env("DDNS_CLOUDFLARE_BASE_URL", cf_server.url())
+        .env("CF_HOOK_MULTI_TOKEN", "secret-hook-multi")
+        .output()
+        .expect("run ddns-monitor with two subscribers");
+
+    m_ip.assert();
+    m_z1.assert();
+    m_r1.assert();
+    m_p1.assert();
+    m_z2.assert();
+    m_r2.assert();
+    m_p2.assert();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+
+    let hook_out = fs::read_to_string(&out_path).expect("read hook output");
+    assert_eq!(hook_out, "203.0.113.10\n2\n");
 }
