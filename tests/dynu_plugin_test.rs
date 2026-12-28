@@ -181,6 +181,50 @@ fn test_dynu_nochange_service_cycle_skips_credentials_and_http() {
 }
 
 #[test]
+fn test_dynu_updated_service_cycle_runs_credentials_command() {
+    let marker = TempFileGuard::new("ddns_dynu_updated_marker");
+    let script = format!("touch '{}' && printf 'lazy-pass'", marker.path().display());
+    let src = CredentialSource::Command(vec!["sh".to_string(), "-c".to_string(), script]);
+
+    let old_ip = Ipv4Addr::new(198, 51, 100, 1);
+    let new_ip = Ipv4Addr::new(198, 51, 100, 5);
+
+    let mut server = mockito::Server::new();
+    let mock = server
+        .mock("GET", "/nic/update")
+        .match_query(mockito::Matcher::AllOf(vec![
+            mockito::Matcher::UrlEncoded("hostname".into(), "test.example.com".into()),
+            mockito::Matcher::UrlEncoded("myip".into(), "198.51.100.5".into()),
+            mockito::Matcher::UrlEncoded("password".into(), "lazy-pass".into()),
+        ]))
+        .with_status(200)
+        .with_body("good 198.51.100.5\n")
+        .expect(1)
+        .create();
+
+    let endpoint = format!("{}/nic/update", server.url());
+    let updater =
+        DynuUpdater::with_endpoint("test.example.com", src, endpoint, Duration::from_secs(2));
+    let service = IpMonitorService::new(
+        Box::new(FakeResolver { ip: new_ip }),
+        Box::new(FakeStateRepo::with_last_ip(old_ip)),
+        Box::new(FakeHistoryRepo),
+        vec![Box::new(updater)],
+    );
+
+    let outcome = service.run().expect("Updated cycle succeeds");
+    assert!(
+        matches!(outcome, RunOutcome::Updated { ip, .. } if ip == new_ip),
+        "expected RunOutcome::Updated for {new_ip}, got {outcome:?}"
+    );
+    assert!(
+        marker.path().exists(),
+        "credential command must execute during Updated cycle"
+    );
+    mock.assert();
+}
+
+#[test]
 fn test_dynu_credential_resolution_failure_maps_to_configuration_error_without_leak() {
     let canary = "dynu-cred-fail-secret-never-print";
     let mut server = mockito::Server::new();
