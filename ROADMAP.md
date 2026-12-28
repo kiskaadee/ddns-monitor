@@ -6,15 +6,15 @@ Intentional future trajectory and completed milestone log. For the current syste
 
 ## Current Direction
 
-`v0.2.0` (Cloudflare MVP) has shipped. The active milestone is `v0.3: Notifications & Live Readiness` — keeping the core small and dependency-light while adding rotation hooks, lazy `DynuUpdater` credentials, and non-NixOS systemd examples before adding additional DDNS providers.
+`v0.2.0` (Cloudflare MVP) has shipped, and 3 of 4 issues in `v0.3: Notifications & Live Readiness` (`#10`, `#11`, `#12`) are merged on `main`. Only Issue `#13` (generic non-NixOS systemd unit and timer examples) remains before closing `v0.3`.
 
 ---
 
 ## Near Term (`v0.3: Notifications & Live Readiness`)
 
-- [x] **Issue [#10](https://github.com/kiskaadee/ddns-monitor/issues/10)** — Bump crate, flake, and NixOS module version strings from `0.1.0` to `0.2.0` and reconcile `ROADMAP.md`.
-- [ ] **Issue [#11](https://github.com/kiskaadee/ddns-monitor/issues/11)** — Add `on_update_command` argv hook for IP rotation notifications.
-- [ ] **Issue [#12](https://github.com/kiskaadee/ddns-monitor/issues/12)** — Migrate `DynuUpdater` to lazy `CredentialSource` resolution.
+- [x] **2026-12-26** — **Issue [#10](https://github.com/kiskaadee/ddns-monitor/issues/10)** — Bump crate, flake, and NixOS module version strings from `0.1.0` to `0.2.0` and reconcile `ROADMAP.md` (PR [#14](https://github.com/kiskaadee/ddns-monitor/pull/14), `b1244e1`).
+- [x] **2026-12-27** — **Issue [#11](https://github.com/kiskaadee/ddns-monitor/issues/11)** — Add `on_update_command` argv hook for IP rotation notifications (PR [#15](https://github.com/kiskaadee/ddns-monitor/pull/15), `0aa3690`).
+- [x] **2026-12-28** — **Issue [#12](https://github.com/kiskaadee/ddns-monitor/issues/12)** — Migrate `DynuUpdater` to lazy `CredentialSource` resolution (PR [#16](https://github.com/kiskaadee/ddns-monitor/pull/16), `3d9512a`).
 - [ ] **Issue [#13](https://github.com/kiskaadee/ddns-monitor/issues/13)** — Ship generic non-NixOS systemd unit and timer examples.
 
 > **Separate track (outside this repository):** Live `~/Config` deployment, `OnFailure` D-Bus/DMS notifications, and the live Cloudflare `--check` smoke test (`RV-06`) are tracked outside `ddns-monitor`.

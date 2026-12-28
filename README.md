@@ -121,7 +121,7 @@ Live Class A provider contract tests live under `tests/contracts/` (run via `pyt
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Current system topology, component responsibilities, runtime boundaries, and invariants.
 - [ROADMAP.md](ROADMAP.md) — Active milestone, upcoming work, and completed delivery log.
-- [docs/adr/](docs/adr/) — Architectural decision records (`ADR-0001`–`ADR-0003`).
+- [docs/adr/](docs/adr/) — Architectural decision records (`ADR-0001`–`ADR-0004`).
 - [docs/contracts/](docs/contracts/) — Verified Class A contract specifications (Dynu, DuckDNS, No-IP).
 
 ---

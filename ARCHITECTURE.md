@@ -52,8 +52,8 @@ flowchart TD
 | `src/infra/state_store.rs` | `JsonStateRepository`: atomic temp-file write + rename for `state.json`. |
 | `src/infra/history_store.rs` | `JsonlHistoryRepository`: append-only JSONL audit log (`history.jsonl`). |
 | `src/plugins/cloudflare.rs` | `CloudflareUpdater` (`name = "cloudflare:<domain>"`, `supports_check() == true`): lazy `CredentialSource` resolution, zone lookup by `zone` (defaulting to `domain`), `A` record lookup, conditional `PATCH {"content": "<ip>"}`. |
-| `src/plugins/dynu.rs` | `DynuUpdater` (`name = "dynu:<domain>"`, `supports_check() == false` default): lazy `CredentialSource` resolution inside `update()` via `DEFAULT_CREDENTIAL_TIMEOUT` (15s), direct HTTP call to Dynu NIC update API (`good` / `nochg` / `badauth`). |
-| `nixos/module.nix` | Declarative NixOS module (`services.ddns-monitor`): generates TOML via `pkgs.formats.toml` using `lib.optionalAttrs`, scopes `LoadCredential` as `${provider}-${domain}.secret` with uniqueness and character `assertions`, enables `StateDirectory = "ddns-monitor"`, `SuccessExitStatus = [ 75 ]`, and hardened defaults (`ProtectHome = true`, `ProtectSystem = "strict"`, `PrivateTmp = true`, `NoNewPrivileges = true`). |
+| `src/plugins/dynu.rs` | `DynuUpdater` (`name = "dynu:<domain>"`, `supports_check() == false` default): lazy `CredentialSource` resolution inside `update()` via `DEFAULT_CREDENTIAL_TIMEOUT` (15s), direct HTTP call to Dynu NIC update API (`good` / `nochg` / `badauth`), `redact_secret()` query-parameter redaction, and `map_ureq_error()` deterministic config error mapping. |
+| `nixos/module.nix` | Declarative NixOS module (`services.ddns-monitor`): generates TOML via `pkgs.formats.toml` using `lib.optionalAttrs`, exposes `onUpdateCommand` (optional argv list emitted as `on_update_command` with non-empty/non-blank head `assertion`), scopes `LoadCredential` as `${provider}-${domain}.secret` with uniqueness and character `assertions`, enables `StateDirectory = "ddns-monitor"`, `SuccessExitStatus = [ 75 ]`, and hardened defaults (`ProtectHome = true`, `ProtectSystem = "strict"`, `PrivateTmp = true`, `NoNewPrivileges = true`). |
 | `flake.nix` | Exports `packages.default` / `packages.ddns-monitor` (plain `nixpkgs` `rustPlatform.buildRustPackage`), `nixosModules.{default, ddns-monitor}`, `devShells.default` (`rust-overlay`, `cargo-nextest`, `cargo-audit`, `uv`, `pytest`, `dnspython`), and `checks.x86_64-linux.{cargo-test, nixos-module}`. |
 
 ---
@@ -70,6 +70,16 @@ flowchart TD
 - `CloudflareListEnvelope::result` is `Option<Vec<T>>` (`#[serde(default = "Option::default")]` to avoid a `T: Default` derive bound): `success: false` with `result: null` preserves `errors[]` via `ProviderRejected`, and `success: true` with null/missing `result` fails as `ProviderRejected`.
 - `zone_id` and `record_id` must satisfy the strict ASCII allowlist `[A-Za-z0-9_-]+` before URL path interpolation.
 - `ureq::Error::{Http, BadUri, InvalidProxyUrl, RequireHttpsOnly, TlsRequired}` map to `UpdateError::ConfigurationError` (exit `1`); transport errors, HTTP `429`, and `5xx` map to `UpdateError::NetworkError` (exit `75` in `--check`).
+
+### Dynu API Safety
+- Because Dynu transmits the credential in the URL query string (`password=...`), `DynuUpdater::map_ureq_error()` maps deterministic `ureq::Error::{Http, BadUri, InvalidProxyUrl, RequireHttpsOnly, TlsRequired}` to `UpdateError::ConfigurationError` with fixed sanitized messages (never echoing raw URIs or query parameters).
+- Network errors and unexpected response bodies pass through `DynuUpdater::redact_secret()`, replacing the resolved credential with `[REDACTED]` as defense-in-depth.
+
+### Post-Update Hook
+- `on_update_command` (optional `Vec<String>`, validated to be non-empty with non-blank `argv[0]`) runs directly via `std::process::Command` (no shell) only on `RunOutcome::Updated` (never on `NoChange`, `PartialFailure`, `AllFailed`, or `--check`).
+- Passes `DDNS_NEW_IP` and `DDNS_SUBSCRIBER_COUNT`; removes every configured `subscribers[*].credentials_env` variable from the child environment; sets `stdin`/`stdout` to `Stdio::null()` and inherits `stderr`.
+- Enforces `DEFAULT_HOOK_TIMEOUT` (15s) via `try_wait()` polling, killing and reaping the direct child PID on timeout (systemd cgroups clean up any remaining descendants on oneshot units).
+- Strictly best-effort: spawn errors, non-zero exits, wait errors, and timeouts are logged via `log::error!` without altering exit code `0` or reverting persisted `last_ip` / `state.json` (see [ADR-0004](docs/adr/0004-desktop-agnostic-on-update-hook.md)).
 
 ### Persistence & Exit Codes
 - `resolve_data_file` precedence for `state.json` and `history.jsonl`: non-blank explicit `state_path`/`history_path` → `STATE_DIRECTORY` → absolute `XDG_STATE_HOME/ddns-monitor/` → `$HOME/.local/state/ddns-monitor/` → `/var/lib/ddns-monitor/`. Relative `XDG_STATE_HOME` values and blank explicit overrides are ignored.
@@ -89,8 +99,8 @@ flowchart TD
 
 ## Testing & CI
 
-- **Rust unit/integration tests** (`tests/*.rs`, `cargo test`): 64 tests across 8 suites using `mockito` HTTP boundaries, in-memory fakes, and RAII temp/env guards.
-- **Nix flake checks** (`nix flake check -L`): `cargo-test` (sandboxed Rust build/test on plain `nixpkgs`) and `nixos-module` (evaluates `nixos/module.nix` with a 4-subscriber matrix, verifies `SuccessExitStatus`, exact sorted `LoadCredential` entries, and validates realized TOML with Python `tomllib`).
+- **Rust unit/integration tests** (`src/`, `tests/*.rs`, `cargo test`): 128 tests (2 library unit tests, 1 binary unit test, and 125 integration tests across 8 suites sharing `tests/common/mod.rs`) using `mockito` HTTP boundaries, in-memory fakes, and RAII temp/env guards.
+- **Nix flake checks** (`nix flake check -L`): `cargo-test` (sandboxed Rust build/test on plain `nixpkgs`) and `nixos-module` (evaluates `nixos/module.nix` with a 4-subscriber matrix, verifies `SuccessExitStatus`, exact sorted `LoadCredential` entries, validates realized TOML with Python `tomllib`, verifies `onUpdateCommand` both when set and when `null` is omitted, and confirms invalid values `[]`, `[""]`, and `["   "]` trigger module `assertions`).
 - **Live contract harness** (`tests/contracts/`, `docs/contracts/`): `uv`/`pytest`/`dnspython` tests documenting verified Class A provider contracts for Dynu, DuckDNS, and No-IP.
 - **CI & hooks**: `.github/workflows/ci.yml` (push to `main` + PRs, `Swatinem/rust-cache@v2`) and tracked `.githooks/pre-commit` (auto-wired by `flake.nix` `shellHook`) both run `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
 
@@ -108,3 +118,4 @@ flowchart TD
 - [ADR-0001: All-or-Nothing `last_ip` Update Semantics](docs/adr/0001-all-or-nothing-last-ip.md)
 - [ADR-0002: Cloudflare `zone`-Only Lookup and Minimal `PATCH` Payload](docs/adr/0002-cloudflare-zone-only-patch.md)
 - [ADR-0003: Lazy `CredentialSource`, `EX_TEMPFAIL` (`75`), and Plain-`nixpkgs` Builds](docs/adr/0003-lazy-credentials-and-ex-tempfail.md)
+- [ADR-0004: Desktop-Agnostic `on_update_command` Post-Update Hook](docs/adr/0004-desktop-agnostic-on-update-hook.md)
