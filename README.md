@@ -20,7 +20,7 @@ changed and other providers could accept the update.
   (fan-out to multiple DDNS provider plugins).
 - Stores the last-known-good IP locally and skips updates when nothing has changed.
 - Supports **Cloudflare** (native v4 `PATCH`, preserving per-record `proxied` and `ttl`) and **Dynu**.
-- For **Cloudflare**, resolves credentials **lazily** only when an update or `--check` actually runs (`env`, `file`, or direct argv `command` — no shell) and performs remote `--check` verification. **Dynu** resolves credentials eagerly at startup and has no remote `--check` (skipped with an explicit log message).
+- For both **Cloudflare** and **Dynu**, credentials are resolved **lazily** only when an update (or Cloudflare `--check`) actually runs (`env`, `file`, or direct argv `command` — no shell). **Cloudflare** performs remote `--check` verification; **Dynu** has no remote `--check` (skipped with an explicit log message without resolving credentials).
 - Exits `75` (`EX_TEMPFAIL`) on transient/offline failures so systemd timers don't scream on brief outages.
 - Runs as a systemd oneshot timer or plain cron job, consuming no resources between invocations.
 
@@ -159,7 +159,7 @@ Import `nixosModules.default` and configure `services.ddns-monitor`:
 1. `last_ip` = the IP from the last fully successful fan-out (all subscribers succeeded).
 2. Discovering an IP does **not** update `last_ip`.
 3. A partial or total update failure leaves `last_ip` unchanged.
-4. No DDNS API calls run when the discovered IP matches `last_ip` (for `cloudflare`, credentials are also resolved lazily, so `credentials_command` is skipped on unchanged IPs; `dynu` currently resolves credentials eagerly at startup).
+4. No DDNS API calls run when the discovered IP matches `last_ip` (both `cloudflare` and `dynu` resolve credentials lazily, so `credentials_command` is skipped on unchanged IPs).
 5. Cloudflare `PATCH` sends only `{"content": "<ip>"}`, preserving `proxied` and `ttl`.
 6. Cloudflare lookup requires `result.len() == 1` for both zone and `A` record (never auto-creates or guesses).
 7. IPv4-only (`AAAA` / IPv6 records are untouched).

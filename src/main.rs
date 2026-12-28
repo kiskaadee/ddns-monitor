@@ -268,17 +268,21 @@ fn main() {
     for sub in &config.subscribers {
         match sub.provider.as_str() {
             "dynu" => {
-                let credential = match sub.resolve_credential() {
-                    Ok(c) => c,
+                let cred_source = match sub.credential_source() {
+                    Ok(s) => s,
                     Err(e) => {
-                        log::error!("Failed resolving credentials for '{}': {}", sub.domain, e);
-                        eprintln!("Credential error for {}: {}", sub.domain, e);
+                        log::error!(
+                            "Invalid credential configuration for '{}': {}",
+                            sub.domain,
+                            e
+                        );
+                        eprintln!("Credential config error for {}: {}", sub.domain, e);
                         std::process::exit(1);
                     }
                 };
                 updaters.push(Box::new(DynuUpdater::new(
                     &sub.domain,
-                    &credential,
+                    cred_source,
                     timeout,
                 )));
             }

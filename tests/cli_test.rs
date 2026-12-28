@@ -134,11 +134,11 @@ credentials_file = "{}"
 
     let mut updaters: Vec<Box<dyn DdnsUpdater>> = Vec::new();
     for sub in &config.subscribers {
-        let cred = sub.resolve_credential().unwrap();
+        let cred_source = sub.credential_source().unwrap();
         let dynu_endpoint = format!("{}/nic/update", dynu_server.url());
         let updater = DynuUpdater::with_endpoint(
             &sub.domain,
-            &cred,
+            cred_source,
             dynu_endpoint,
             Duration::from_secs(config.ip_providers.timeout_secs),
         );
@@ -376,6 +376,50 @@ credentials_env = "DYNU_CHECK_TEST_TOKEN"
     assert!(
         stderr.contains("Check complete: 0 passed, 1 skipped."),
         "expected 'Check complete: 0 passed, 1 skipped.', got:\n{stderr}"
+    );
+}
+
+#[test]
+fn test_cli_check_dynu_skips_without_running_credentials_command() {
+    let bin = env!("CARGO_BIN_EXE_ddns-monitor");
+    let temp_dir = TempDirGuard::new("check_dynu_lazy_cred_cmd");
+    let marker_path = temp_dir.path().join("cred_cmd_ran");
+    let cfg_path = write_config(
+        temp_dir.path(),
+        &format!(
+            r#"
+[ip_providers]
+urls = ["http://127.0.0.1:9/ip"]
+timeout_secs = 1
+
+[[subscribers]]
+provider = "dynu"
+domain = "home.example.org"
+credentials_command = ["sh", "-c", 'touch "{}" && echo dummy-token']
+"#,
+            marker_path.display()
+        ),
+    );
+
+    let output = Command::new(bin)
+        .args(["--check", "--config", cfg_path.to_str().unwrap()])
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("run --check with dynu credentials_command");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Check skipped for 'dynu:home.example.org' (no remote check supported)"),
+        "expected skip log for dynu subscriber, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Check complete: 0 passed, 1 skipped."),
+        "expected 'Check complete: 0 passed, 1 skipped.', got:\n{stderr}"
+    );
+    assert!(
+        !marker_path.exists(),
+        "credentials_command must not run when --check skips dynu"
     );
 }
 
