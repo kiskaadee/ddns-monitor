@@ -1,0 +1,32 @@
+[Unit]
+Description=DDNS Smart IP Change Monitor and Updater
+Documentation=https://github.com/kiskaadee/ddns-monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ddns-monitor --config /etc/ddns-monitor/config.toml
+StateDirectory=ddns-monitor
+TimeoutStartSec=60
+
+# Why: normal mode exits 75 (BSD EX_TEMPFAIL) only on AllProvidersFailed (update
+# failures exit 1), and --check exits 75 on all-network/5xx/429 errors; treating
+# 75 as a clean exit prevents noisy failed-unit alerts during brief outages.
+SuccessExitStatus=75
+
+# Optional: pass secret files via systemd credentials. ddns-monitor does not
+# expand env vars in config.toml, so reference the literal path (matching nixos/module.nix):
+#   credentials_file = "/run/credentials/ddns-monitor.service/cloudflare-example.com.secret"
+# Prefer setting LoadCredential= in a drop-in via `sudo systemctl edit ddns-monitor.service`.
+# LoadCredential=cloudflare-example.com.secret:/etc/ddns-monitor/cf.secret
+
+# Hardening (mirrors nixos/module.nix)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+# Why: ProtectHome=true blocks /root and /home. Keep credentials_command and
+# on_update_command executables and key files at absolute paths outside /root
+# and /home (e.g. /etc/ddns-monitor or /run/secrets), or override with
+# ProtectHome=false in a drop-in.
+ProtectHome=true
