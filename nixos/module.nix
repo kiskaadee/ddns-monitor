@@ -48,14 +48,16 @@ in
       type = lib.types.package;
       default = pkgs.ddns-monitor or (pkgs.rustPlatform.buildRustPackage {
         pname = "ddns-monitor";
-        version = "0.2.0";
+        version = "0.3.0";
         src = ../.;
         cargoLock = {
           lockFile = ../Cargo.lock;
         };
         meta = with lib; {
           description = "Provider-agnostic DDNS monitor with plugin architecture";
+          homepage = "https://github.com/kiskaadee/ddns-monitor";
           license = licenses.unlicense;
+          mainProgram = "ddns-monitor";
         };
       });
       description = "The ddns-monitor package to use.";
@@ -135,7 +137,9 @@ in
               LoadCredential is auto-generated only for credentialsFile; using LoadCredential
               for a credentialsCommand key requires manually setting
               systemd.services.ddns-monitor.serviceConfig.LoadCredential and referencing
-              $CREDENTIALS_DIRECTORY/... .
+              the literal path /run/credentials/ddns-monitor.service/<name>
+              (credentialsCommand runs directly without a shell and does not expand
+              environment variables).
             '';
           };
         };
@@ -213,10 +217,12 @@ in
         ProtectSystem = "strict";
         # Why: hardened default blocks /root and /home; credentialsCommand reading keys
         # there requires moving keys outside home dirs (e.g. /run/secrets) or overriding
-        # ProtectHome = lib.mkForce false;. LoadCredential is auto-generated only for
-        # credentialsFile; using LoadCredential for a credentialsCommand key requires
-        # manually setting systemd.services.ddns-monitor.serviceConfig.LoadCredential
-        # and referencing $CREDENTIALS_DIRECTORY/... .
+        # ProtectHome = lib.mkForce false;.
+        # LoadCredential is auto-generated only for credentialsFile; using LoadCredential
+        # for a credentialsCommand key requires manually setting
+        # systemd.services.ddns-monitor.serviceConfig.LoadCredential and referencing
+        # the literal path /run/credentials/ddns-monitor.service/<name>
+        # (credentialsCommand runs directly without a shell and does not expand env vars).
         ProtectHome = true;
         ReadWritePaths = [ "/var/lib/ddns-monitor" ];
       };

@@ -3,7 +3,7 @@
 > [!NOTE]
 > This document details the technical contract for Dynu's Dynamic DNS update endpoint.
 > All findings below reflect empirical verification against Dynu production endpoints
-> on October 29, 2026, executed via [`tests/contracts/test_dynu_contract.py`](file:///home/kiskaadee/Projects/active/ddns-monitor/tests/contracts/test_dynu_contract.py).
+> on October 29, 2026, executed via [`tests/contracts/test_dynu_contract.py`](../../tests/contracts/test_dynu_contract.py).
 
 ---
 
@@ -60,7 +60,7 @@ Dynu's edge gateway actively inspects the `myip` parameter. Non-routable address
 
 ## 4. Adapter Implementation Requirements (Rust Engine)
 
-The Dynu plugin ([`src/plugins/dynu.rs`](file:///home/kiskaadee/Projects/active/ddns-monitor/src/plugins/dynu.rs)) must observe the following contract invariants:
+The Dynu plugin ([`src/plugins/dynu.rs`](../../src/plugins/dynu.rs)) must observe the following contract invariants:
 
 1. **Flexible `nochg` Matching:**
    Do not split response tokens expecting `nochg <ip>`. Treat any response starting with `nochg` as an idempotent success:

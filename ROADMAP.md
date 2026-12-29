@@ -6,16 +6,13 @@ Intentional future trajectory and completed milestone log. For the current syste
 
 ## Current Direction
 
-`v0.2.0` (Cloudflare MVP) has shipped, and 3 of 4 issues in `v0.3: Notifications & Live Readiness` (`#10`, `#11`, `#12`) are merged on `main`. Only Issue `#13` (generic non-NixOS systemd unit and timer examples) remains before closing `v0.3`.
+`v0.3.0` (`Notifications & Live Readiness`) completes all planned in-repo milestone work. Active focus shifts to live `~/Config` deployment and operational validation outside this repository before introducing additional DDNS providers.
 
 ---
 
-## Near Term (`v0.3: Notifications & Live Readiness`)
+## Near Term
 
-- [x] **2026-12-26** — **Issue [#10](https://github.com/kiskaadee/ddns-monitor/issues/10)** — Bump crate, flake, and NixOS module version strings from `0.1.0` to `0.2.0` and reconcile `ROADMAP.md` (PR [#14](https://github.com/kiskaadee/ddns-monitor/pull/14), `b1244e1`).
-- [x] **2026-12-27** — **Issue [#11](https://github.com/kiskaadee/ddns-monitor/issues/11)** — Add `on_update_command` argv hook for IP rotation notifications (PR [#15](https://github.com/kiskaadee/ddns-monitor/pull/15), `0aa3690`).
-- [x] **2026-12-28** — **Issue [#12](https://github.com/kiskaadee/ddns-monitor/issues/12)** — Migrate `DynuUpdater` to lazy `CredentialSource` resolution (PR [#16](https://github.com/kiskaadee/ddns-monitor/pull/16), `3d9512a`).
-- [ ] **Issue [#13](https://github.com/kiskaadee/ddns-monitor/issues/13)** — Ship generic non-NixOS systemd unit and timer examples.
+No in-repo feature issues are currently queued.
 
 > **Separate track (outside this repository):** Live `~/Config` deployment, `OnFailure` D-Bus/DMS notifications, and the live Cloudflare `--check` smoke test (`RV-06`) are tracked outside `ddns-monitor`.
 
@@ -48,6 +45,13 @@ Intentional future trajectory and completed milestone log. For the current syste
 ---
 
 ## Completed
+
+### `v0.3: Notifications & Live Readiness` (`v0.3.0`, Milestone 2)
+- [x] **2026-12-26** — **Issue [#10](https://github.com/kiskaadee/ddns-monitor/issues/10)** — Bump crate, flake, and NixOS module version strings from `0.1.0` to `0.2.0` and reconcile `ROADMAP.md` (PR [#14](https://github.com/kiskaadee/ddns-monitor/pull/14), `b1244e1`).
+- [x] **2026-12-27** — **Issue [#11](https://github.com/kiskaadee/ddns-monitor/issues/11)** — Add desktop-agnostic `on_update_command` argv hook for IP rotation notifications (PR [#15](https://github.com/kiskaadee/ddns-monitor/pull/15), `0aa3690`; [ADR-0004](docs/adr/0004-desktop-agnostic-on-update-hook.md)).
+- [x] **2026-12-28** — **Issue [#12](https://github.com/kiskaadee/ddns-monitor/issues/12)** — Migrate `DynuUpdater` to lazy `CredentialSource` resolution, redact query-string secrets, and remove eager `resolve_credential()` (PR [#16](https://github.com/kiskaadee/ddns-monitor/pull/16), `3d9512a`).
+- [x] **2026-12-29** — **Issue [#13](https://github.com/kiskaadee/ddns-monitor/issues/13)** — Ship generic non-NixOS systemd service/timer examples and install guide under `contrib/systemd/` (PR [#17](https://github.com/kiskaadee/ddns-monitor/pull/17), `1d34b16`).
+- [x] **2026-12-29** — **Issue [#18](https://github.com/kiskaadee/ddns-monitor/issues/18)** — Align `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `uv.lock`, `flake.nix`, and `nixos/module.nix` versions and metadata to `0.3.0`; derive HTTP `User-Agent` from `CARGO_PKG_VERSION`; fix `$CREDENTIALS_DIRECTORY` guidance and contract doc links; update `ARCHITECTURE.md` and `ROADMAP.md`.
 
 ### `v0.2: Cloudflare MVP` (released as `v0.2.0` at `4a3c72c`, closed Milestone 1)
 - [x] **2026-12-26** — `CloudflareUpdater` (`zone`-only, minimal `PATCH {"content": ip}`), lazy `CredentialSource` (`Env` / `File` / direct-argv `Command`), `$XDG_STATE_HOME` / `~/.local/state/ddns-monitor/`, `--check`, exit `75` (`EX_TEMPFAIL`), and plain-`nixpkgs` builds (`364bfa5`, `cb81ff7`).

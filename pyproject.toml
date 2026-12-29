@@ -1,6 +1,6 @@
 [project]
 name = "ddns-monitor-contracts"
-version = "0.1.0"
+version = "0.3.0"
 description = "Deterministic live contract test suite for DDNS provider adapters"
 readme = "README.md"
 requires-python = ">=3.11"

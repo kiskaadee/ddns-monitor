@@ -3,7 +3,7 @@
 > [!NOTE]
 > This document details the technical contract for DuckDNS's Dynamic DNS update endpoint.
 > All findings below reflect empirical verification against DuckDNS production endpoints
-> on October 29, 2026, executed via [`tests/contracts/test_duckdns_contract.py`](file:///home/kiskaadee/Projects/active/ddns-monitor/tests/contracts/test_duckdns_contract.py).
+> on October 29, 2026, executed via [`tests/contracts/test_duckdns_contract.py`](../../tests/contracts/test_duckdns_contract.py).
 
 ---
 

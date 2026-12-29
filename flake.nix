@@ -99,7 +99,7 @@
       packages.${system} = rec {
         ddns-monitor = plainPkgs.rustPlatform.buildRustPackage {
           pname = "ddns-monitor";
-          version = "0.2.0";
+          version = "0.3.0";
           src = ./.;
 
           cargoLock = {
@@ -108,7 +108,9 @@
 
           meta = with plainPkgs.lib; {
             description = "Provider-agnostic DDNS monitor with plugin architecture";
+            homepage = "https://github.com/kiskaadee/ddns-monitor";
             license = licenses.unlicense;
+            mainProgram = "ddns-monitor";
             maintainers = [ ];
           };
         };
@@ -128,7 +130,7 @@
         # cargo test inside a sandbox — proves tests pass without network/fs
         cargo-test = plainPkgs.rustPlatform.buildRustPackage {
           pname = "ddns-monitor-tests";
-          version = "0.2.0";
+          version = "0.3.0";
           src = ./.;
           cargoLock = {
             lockFile = ./Cargo.lock;

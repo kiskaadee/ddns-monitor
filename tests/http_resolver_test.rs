@@ -6,8 +6,9 @@ use std::time::Duration;
 #[test]
 fn test_http_resolver_success() {
     let mut server = mockito::Server::new();
-    let _m = server
+    let m = server
         .mock("GET", "/ip")
+        .match_header("user-agent", "ddns-monitor/0.3.0")
         .with_status(200)
         .with_header("content-type", "text/plain")
         .with_body("93.184.216.34\n")
@@ -20,6 +21,7 @@ fn test_http_resolver_success() {
     assert_eq!(res.ip, Ipv4Addr::new(93, 184, 216, 34));
     assert_eq!(res.provider, url);
     assert_eq!(res.provider_index, 0);
+    m.assert();
 }
 
 #[test]

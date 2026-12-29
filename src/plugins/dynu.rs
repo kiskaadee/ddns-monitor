@@ -125,7 +125,7 @@ impl DdnsUpdater for DynuUpdater {
             .query("hostname", &self.domain)
             .query("myip", ip.to_string())
             .query("password", &credential)
-            .header("User-Agent", "ddns-monitor/0.1.0")
+            .header("User-Agent", crate::USER_AGENT)
             .call();
 
         let mut response = resp.map_err(|e| self.map_ureq_error(e, &credential))?;

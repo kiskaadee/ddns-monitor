@@ -55,6 +55,7 @@ flowchart TD
 | `src/plugins/dynu.rs` | `DynuUpdater` (`name = "dynu:<domain>"`, `supports_check() == false` default): lazy `CredentialSource` resolution inside `update()` via `DEFAULT_CREDENTIAL_TIMEOUT` (15s), direct HTTP call to Dynu NIC update API (`good` / `nochg` / `badauth`), `redact_secret()` query-parameter redaction, and `map_ureq_error()` deterministic config error mapping. |
 | `nixos/module.nix` | Declarative NixOS module (`services.ddns-monitor`): generates TOML via `pkgs.formats.toml` using `lib.optionalAttrs`, exposes `onUpdateCommand` (optional argv list emitted as `on_update_command` with non-empty/non-blank head `assertion`), scopes `LoadCredential` as `${provider}-${domain}.secret` with uniqueness and character `assertions`, enables `StateDirectory = "ddns-monitor"`, `SuccessExitStatus = [ 75 ]`, and hardened defaults (`ProtectHome = true`, `ProtectSystem = "strict"`, `PrivateTmp = true`, `NoNewPrivileges = true`). |
 | `flake.nix` | Exports `packages.default` / `packages.ddns-monitor` (plain `nixpkgs` `rustPlatform.buildRustPackage`), `nixosModules.{default, ddns-monitor}`, `devShells.default` (`rust-overlay`, `cargo-nextest`, `cargo-audit`, `uv`, `pytest`, `dnspython`), and `checks.x86_64-linux.{cargo-test, nixos-module}`. |
+| `contrib/systemd/` | Generic non-NixOS systemd oneshot service/timer examples and install guide (`ddns-monitor.service`, `ddns-monitor.timer`, `README.md`) mirroring `nixos/module.nix` hardening, `StateDirectory=ddns-monitor`, and `SuccessExitStatus=75` defaults. |
 
 ---
 
