@@ -46,7 +46,7 @@ impl IpResolver for HttpIpResolver {
             let resp = self
                 .agent
                 .get(url)
-                .header("User-Agent", "ddns-monitor/0.1.0")
+                .header("User-Agent", crate::USER_AGENT)
                 .call();
 
             let mut response = match resp {

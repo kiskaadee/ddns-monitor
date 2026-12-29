@@ -14,8 +14,9 @@ use std::time::Duration;
 #[test]
 fn test_dynu_updater_good_response() {
     let mut server = mockito::Server::new();
-    let _m = server
+    let m = server
         .mock("GET", "/nic/update")
+        .match_header("user-agent", "ddns-monitor/0.3.0")
         .match_query(mockito::Matcher::AllOf(vec![
             mockito::Matcher::UrlEncoded("hostname".into(), "test.example.com".into()),
             mockito::Matcher::UrlEncoded("myip".into(), "198.51.100.5".into()),
@@ -35,6 +36,7 @@ fn test_dynu_updater_good_response() {
 
     let res = updater.update(Ipv4Addr::new(198, 51, 100, 5));
     assert!(res.is_ok());
+    m.assert();
 }
 
 #[test]

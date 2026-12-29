@@ -62,6 +62,7 @@ fn test_cloudflare_updater_name_and_happy_path_patch() {
             "roadtotech.me".into(),
         ))
         .match_header("authorization", "Bearer cf-secret-token")
+        .match_header("user-agent", "ddns-monitor/0.3.0")
         .with_status(200)
         .with_body(r#"{"success":true,"result":[{"id":"zone123"}],"errors":[]}"#)
         .expect(1)
@@ -74,6 +75,7 @@ fn test_cloudflare_updater_name_and_happy_path_patch() {
             mockito::Matcher::UrlEncoded("name".into(), "ssh.roadtotech.me".into()),
         ]))
         .match_header("authorization", "Bearer cf-secret-token")
+        .match_header("user-agent", "ddns-monitor/0.3.0")
         .with_status(200)
         .with_body(
             r#"{"success":true,"result":[{"id":"rec456","content":"198.51.100.1","proxied":false,"ttl":300}],"errors":[]}"#,
@@ -85,6 +87,7 @@ fn test_cloudflare_updater_name_and_happy_path_patch() {
         .mock("PATCH", "/zones/zone123/dns_records/rec456")
         .match_header("authorization", "Bearer cf-secret-token")
         .match_header("content-type", "application/json")
+        .match_header("user-agent", "ddns-monitor/0.3.0")
         .match_body(r#"{"content":"198.51.100.9"}"#)
         .with_status(200)
         .with_body(

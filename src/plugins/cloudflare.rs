@@ -307,7 +307,7 @@ impl CloudflareUpdater {
             .get(&zones_url)
             .query("name", &self.zone)
             .header("Authorization", &auth_header)
-            .header("User-Agent", "ddns-monitor/0.1.0")
+            .header("User-Agent", crate::USER_AGENT)
             .call()
             .map_err(|e| self.map_ureq_error(e, "Zone lookup"))?;
 
@@ -341,7 +341,7 @@ impl CloudflareUpdater {
             .query("type", "A")
             .query("name", &self.domain)
             .header("Authorization", &auth_header)
-            .header("User-Agent", "ddns-monitor/0.1.0")
+            .header("User-Agent", crate::USER_AGENT)
             .call()
             .map_err(|e| self.map_ureq_error(e, "DNS record lookup"))?;
 
@@ -442,7 +442,7 @@ impl DdnsUpdater for CloudflareUpdater {
             .patch(&patch_url)
             .header("Authorization", &auth_header)
             .header("Content-Type", "application/json")
-            .header("User-Agent", "ddns-monitor/0.1.0")
+            .header("User-Agent", crate::USER_AGENT)
             .send(payload.as_str())
             .map_err(|e| self.map_ureq_error(e, "PATCH request"))?;
 
