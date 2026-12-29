@@ -4,7 +4,7 @@
 > This document details the technical contract for No-IP's Dynamic DNS update endpoint.
 > All findings below reflect empirical verification against No-IP production endpoints
 > (`dynupdate.no-ip.com`) on October 30, 2026, executed via
-> [`tests/contracts/test_noip_contract.py`](file:///home/kiskaadee/Projects/active/ddns-monitor/tests/contracts/test_noip_contract.py).
+> [`tests/contracts/test_noip_contract.py`](../../tests/contracts/test_noip_contract.py).
 
 ---
 
