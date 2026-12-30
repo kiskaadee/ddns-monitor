@@ -20,6 +20,7 @@ No in-repo feature issues are currently queued.
 
 ## Medium Term
 
+- [ ] **Non-NixOS / CLI portability polish** (Issue [#20](https://github.com/kiskaadee/ddns-monitor/issues/20)) — Fix bare-filename `state_path`/`history_path` `parent()` handling (`ENOENT`), honor `$XDG_CONFIG_HOME`, add `-V`/`--version`, and evaluate Unix process-group (`setpgid`/`killpg`) timeout cleanup outside systemd cgroups.
 - [ ] **`DuckDNSUpdater` plugin** — Class A contract spec verified in [docs/contracts/class-a-duckdns.md](docs/contracts/class-a-duckdns.md); deferred until needed (YAGNI).
 - [ ] **`NoIpUpdater` plugin** — Class A contract spec verified in [docs/contracts/class-a-noip.md](docs/contracts/class-a-noip.md); deferred until needed (YAGNI).
 
@@ -27,7 +28,7 @@ No in-repo feature issues are currently queued.
 
 ## Future / Exploratory
 
-- Static `musl` release binaries for non-NixOS Linux distributions.
+- Multi-arch builds (`x86_64-linux` + `aarch64-linux` in `flake.nix`) and static `musl` binaries attached to GitHub Releases for non-NixOS Linux distributions.
 - Compile-time Cargo feature flags per provider plugin if the provider count grows.
 - Per-subscriber `last_ip` advancement (only if all-or-nothing retries in [ADR-0001](docs/adr/0001-all-or-nothing-last-ip.md) cause real operational noise).
 - Cloudflare `zone_id` or `proxied: Option<bool>` overrides (only if required by restricted tokens or declarative proxy management — currently YAGNI per [ADR-0002](docs/adr/0002-cloudflare-zone-only-patch.md)).
